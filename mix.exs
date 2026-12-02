@@ -95,7 +95,7 @@ defmodule Capstan.MixProject do
         Guides: ["docs/recipes.md", "docs/telemetry.md"]
       ],
       main: "readme",
-      source_ref: "v#{@version}",
+      source_ref: "baselabs_capstan-v#{@version}",
       source_url: @source_url,
       extras: [
         "README.md",
