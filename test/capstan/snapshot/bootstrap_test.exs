@@ -659,10 +659,8 @@ defmodule Capstan.Snapshot.BootstrapTest do
   ## ---------------------------------------------------------------------------
 
   defp scripted_connect_fun(sequences, capture \\ nil) do
-    {:ok, agent} = Agent.start_link(fn -> sequences end)
-    {:ok, counter} = Agent.start_link(fn -> 0 end)
-    on_exit(fn -> if Process.alive?(agent), do: Agent.stop(agent) end)
-    on_exit(fn -> if Process.alive?(counter), do: Agent.stop(counter) end)
+    agent = start_supervised!(Supervisor.child_spec({Agent, fn -> sequences end}, id: make_ref()))
+    counter = start_supervised!(Supervisor.child_spec({Agent, fn -> 0 end}, id: make_ref()))
 
     fn _connection ->
       case pop_script(agent) do

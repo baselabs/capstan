@@ -346,8 +346,7 @@ defmodule Capstan.QueryTest do
   ## ---------------------------------------------------------------------------
 
   defp scripted_connect_fun(sequences) do
-    {:ok, agent} = Agent.start_link(fn -> sequences end)
-    on_exit(fn -> if Process.alive?(agent), do: Agent.stop(agent) end)
+    agent = start_supervised!(Supervisor.child_spec({Agent, fn -> sequences end}, id: make_ref()))
 
     fn _connection ->
       case pop_script(agent) do
@@ -366,8 +365,7 @@ defmodule Capstan.QueryTest do
 
   # A connect_fun that always fails, counting its invocations so the retry budget is provable.
   defp counting_failing_connect_fun do
-    {:ok, count} = Agent.start_link(fn -> 0 end)
-    on_exit(fn -> if Process.alive?(count), do: Agent.stop(count) end)
+    count = start_supervised!(Supervisor.child_spec({Agent, fn -> 0 end}, id: make_ref()))
 
     fun = fn _connection ->
       Agent.update(count, &(&1 + 1))

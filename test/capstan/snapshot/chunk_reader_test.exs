@@ -927,10 +927,8 @@ defmodule Capstan.Snapshot.ChunkReaderTest do
     do: Agent.update(agent, fn s -> put_in(s.cfg.columns, columns) end)
 
   defp start_mock(cfg) do
-    {:ok, agent} =
-      Agent.start_link(fn -> %{cfg: cfg, recorded: [], faults: %{}, open_boundary: 0} end)
-
-    on_exit(fn -> if Process.alive?(agent), do: Agent.stop(agent) end)
+    initial = %{cfg: cfg, recorded: [], faults: %{}, open_boundary: 0}
+    agent = start_supervised!(Supervisor.child_spec({Agent, fn -> initial end}, id: make_ref()))
 
     {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: @loopback])
     {:ok, port} = :inet.port(listen)
