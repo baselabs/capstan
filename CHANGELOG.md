@@ -6,6 +6,8 @@ All notable changes to capstan are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-11
+
 Two contract changes make this a major release; [Upgrading to 2.0](documentation/how-to/upgrade-to-2-0.md)
 gives the code changes for each.
 
@@ -620,7 +622,8 @@ C1 ships **lib-owned checkpoint mode** and **resume-from-durable-checkpoint**
 (`:sink_owned_mode_unsupported`, `:start_position_override_unsupported`,
 `:start_position_current_unsupported`).
 
-[Unreleased]: https://github.com/baselabs/capstan/compare/v1.3.3...HEAD
+[Unreleased]: https://github.com/baselabs/capstan/compare/baselabs_capstan-v2.0.0...HEAD
+[2.0.0]: https://github.com/baselabs/capstan/compare/v1.3.3...baselabs_capstan-v2.0.0
 [1.3.3]: https://github.com/baselabs/capstan/compare/v1.3.2...v1.3.3
 [1.3.2]: https://github.com/baselabs/capstan/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/baselabs/capstan/compare/v1.3.0...v1.3.1
