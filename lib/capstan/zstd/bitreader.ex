@@ -3,19 +3,18 @@ import Bitwise
 defmodule Capstan.Zstd.BitReader do
   import Bitwise
 
-  @moduledoc """
-  The two bit readers zstd needs (RFC 8878, conventions derived first-hand).
-
-  - `Forward` — FSE table descriptions: bytes consumed first→last, the
-    first-consumed bit is the LSB of a multi-bit value.
-  - `Reverse` — Huffman-coded streams and sequence bitstreams: bytes walked
-    last→first, bits MSB→LSB within each byte, after skipping the zero padding
-    and the final `1` bit in the stream's last byte; the FIRST bit read is the
-    MSB of a multi-bit value.
-
-  Both track remaining usable bits so FSE weight decoding can detect the
-  overflow condition ("extra bits are zero") and stop.
-  """
+  # The two bit readers zstd needs (RFC 8878, conventions derived first-hand).
+  #
+  # - `Forward` — FSE table descriptions: bytes consumed first→last, the
+  #   first-consumed bit is the LSB of a multi-bit value.
+  # - `Reverse` — Huffman-coded streams and sequence bitstreams: bytes walked
+  #   last→first, bits MSB→LSB within each byte, after skipping the zero padding
+  #   and the final `1` bit in the stream's last byte; the FIRST bit read is the
+  #   MSB of a multi-bit value.
+  #
+  # Both track remaining usable bits so FSE weight decoding can detect the
+  # overflow condition ("extra bits are zero") and stop.
+  @moduledoc false
 
   # -- forward (LSB-first) ------------------------------------------------------
 
@@ -64,10 +63,9 @@ defmodule Capstan.Zstd.BitReader do
   # -- reverse (MSB-first, from the end) ---------------------------------------
 
   defmodule Reverse do
-    @moduledoc """
-    The MSB-first, last-byte-first bit reader — see the parent module's moduledoc for the
-    RFC 8878 conventions it implements. Internal to the zstd decoder.
-    """
+    # The MSB-first, last-byte-first bit reader — see the parent module's moduledoc for the
+    # RFC 8878 conventions it implements. Internal to the zstd decoder.
+    @moduledoc false
     @type t :: %__MODULE__{bits: tuple(), pos: non_neg_integer()}
     defstruct [:bits, :pos]
 

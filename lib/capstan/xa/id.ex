@@ -1,23 +1,22 @@
 defmodule Capstan.Xa.Id do
-  @moduledoc """
-  The value-free identity of an XA transaction (ADR-0006, Rule 1).
-
-  `gtrid`/`bqual` are application-chosen bytes — row-value class — so the pool keys on
-  a **sha256 digest** of the canonical XID frame, and the raw bytes are never stored,
-  logged, or emitted. Even the digest is never emitted (a digest of a low-entropy
-  application XID is dictionary-reversible); it exists as the in-memory pool key ONLY.
-  Telemetry and errors correlate on server-assigned GTIDs, never on anything
-  XID-derived.
-
-  Both XID encodings capstan sees produce the same digest:
-
-    * the `XA_prepare_log_event` (type 38) body — `one_phase` byte, `format_id` /
-      `gtrid_length` / `bqual_length` as little-endian u32s, then the raw bytes
-      (layout read from the MySQL server source, `control_events.cpp`);
-    * the resolution `QUERY` text — `XA COMMIT X'<hex gtrid>',X'<hex bqual>',<format_id>`
-      (and `XA ROLLBACK`), the canonical hex-literal form the server writes (captured
-      live; `test/fixtures/binlog/xa/`).
-  """
+  # The value-free identity of an XA transaction (ADR-0006, Rule 1).
+  #
+  # `gtrid`/`bqual` are application-chosen bytes — row-value class — so the pool keys on
+  # a **sha256 digest** of the canonical XID frame, and the raw bytes are never stored,
+  # logged, or emitted. Even the digest is never emitted (a digest of a low-entropy
+  # application XID is dictionary-reversible); it exists as the in-memory pool key ONLY.
+  # Telemetry and errors correlate on server-assigned GTIDs, never on anything
+  # XID-derived.
+  #
+  # Both XID encodings capstan sees produce the same digest:
+  #
+  #   * the `XA_prepare_log_event` (type 38) body — `one_phase` byte, `format_id` /
+  #     `gtrid_length` / `bqual_length` as little-endian u32s, then the raw bytes
+  #     (layout read from the MySQL server source, `control_events.cpp`);
+  #   * the resolution `QUERY` text — `XA COMMIT X'<hex gtrid>',X'<hex bqual>',<format_id>`
+  #     (and `XA ROLLBACK`), the canonical hex-literal form the server writes (captured
+  #     live; `test/fixtures/binlog/xa/`).
+  @moduledoc false
 
   @typedoc "A parsed XID's value-free identity: the sha256 digest of the canonical frame."
   @type t :: <<_::256>>

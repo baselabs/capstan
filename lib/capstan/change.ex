@@ -1,16 +1,17 @@
 defmodule Capstan.Change do
   @moduledoc """
-  A single row change within a `Capstan.Transaction`.
+  One row change: a row inserted, updated or deleted in a transaction, or a row read by
+  the initial snapshot.
 
-  `record` is the row AFTER the change — a `column_name => value` map — present
-  for `:insert`/`:update` and `nil` for `:delete`. `old_record` is the row BEFORE
-  the change, present for `:update`/`:delete` and `nil` for `:insert`.
+  | `op` | `record` | `old_record` | Delivered through |
+  | --- | --- | --- | --- |
+  | `:insert` | the new row | `nil` | `c:Capstan.Sink.handle_transaction/1` |
+  | `:update` | the row after | the row before | `c:Capstan.Sink.handle_transaction/1` |
+  | `:delete` | `nil` | the deleted row | `c:Capstan.Sink.handle_transaction/1` |
+  | `:snapshot` | the full row | `nil` | `c:Capstan.Sink.handle_snapshot/2` |
 
-  `:snapshot` (C2) is a backfill row delivered by the initial-snapshot path, NOT a
-  streamed committed change: `record` is the full row, `old_record` is `nil`, and it
-  carries no GTID (a snapshot chunk is not a committed transaction — see
-  `c:Capstan.Sink.handle_snapshot/2`). It is delivered through `handle_snapshot/2`, never
-  `handle_transaction/1`.
+  A row is a map from column name (a string) to value. A snapshot row belongs to no
+  transaction and carries no GTID.
 
   ## Column values
 
@@ -31,9 +32,9 @@ defmodule Capstan.Change do
       and labeled Base64 for opaque binary values. A JSON number that would lose digits in the
       decimal-to-float round trip halts with `:unsupported_column_type`.
 
-  Column VALUES are user data (Rule 1) — never logged or attached to telemetry.
-  Column NAMES stay strings, never atoms (a wide or attacker-influenced schema
-  must not exhaust the atom table).
+  Capstan never logs column values or attaches them to telemetry, and inspecting a change
+  shows only `op`, `schema` and `table`. Column names stay strings, so a wide or hostile
+  schema cannot exhaust the atom table.
   """
 
   @type t :: %__MODULE__{

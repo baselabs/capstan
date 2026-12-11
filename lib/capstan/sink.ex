@@ -1,117 +1,85 @@
 defmodule Capstan.Sink do
   @moduledoc """
-  The consumer behaviour: a capstan pipeline delivers committed transactions and
-  DDL schema changes to a sink and, in sink-owned checkpoint mode, reads the durable
-  processed position back through `c:checkpoint/0`.
+  The behavior your code implements to receive a pipeline's data: committed transactions,
+  schema changes, snapshot chunks and, in sink-owned mode, the stored position.
 
-  ## Callbacks are all optional; required-ness is a per-mode config concern
+  Every callback is optional in the behavior; `Capstan.start_link/1` checks the ones the
+  configuration needs and refuses to start without them:
 
-  Every callback here is an `@optional_callbacks` entry — the behaviour itself imposes
-  **no** required set. Which callbacks a given sink MUST implement depends on the
-  configured checkpoint mode; that per-mode requirement is validated where the pipeline
-  starts up and checks its config (not by this behaviour, and not yet wired as of this
-  module — see the pipeline's start-up validation):
+  | Callback | Required when |
+  | --- | --- |
+  | `c:handle_transaction/1` | always |
+  | `c:handle_schema_change/2` | always |
+  | `c:checkpoint/0` | `:checkpoint_store` is left out (sink-owned checkpoints) |
+  | `c:handle_snapshot/2` | a `:snapshot` block is configured |
+  | `c:handle_batch/2` | `batch: [mode: :sink_owned]` is configured |
 
-    * **Sink-owned checkpoint mode** (no `:checkpoint_store`): the sink persists the
-      position atomically with its own data write and hands it back via
-      `c:checkpoint/0`; `c:checkpoint/0` and `c:handle_transaction/1` are required.
-    * **Lib-owned checkpoint mode** (`:checkpoint_store` configured): the position is
-      persisted by `Capstan.CheckpointStore`, so `c:checkpoint/0` is not consulted;
-      `c:handle_transaction/1` is required.
-    * `c:handle_schema_change/2` is required only when DDL delivery is enabled.
+  Three rules keep a sink correct:
 
-  Splitting required-ness out of the behaviour keeps a sink from being forced to stub
-  a callback its mode never calls.
+    * Enumerate `txn.changes` once, in a single pass. It is typed `Enumerable.t()`; never
+      call `length/1` or `Enum.count/1` on it, and never enumerate it twice.
+    * Test whether a transaction is already applied with `Capstan.Gtid.member?/2`, never by
+      comparing GTID numbers: a GTID set can have gaps.
+    * The checkpoint records every transaction capstan processed, delivered or filtered, not
+      only the ones your sink received.
 
-  ## Three load-bearing contracts
-
-  These are not style notes; each guards a silent-loss class the type signature alone
-  does not catch.
-
-    * **`changes` is `Enumerable.t()`, not a list — a sink must never call `length/1`
-      on it** (nor `Enum.count/1`, nor anything else that consumes it more than once).
-      C1 delivers a list today, but the type is the day-one contract because C3's
-      spill/batch work makes `changes` a lazy, single-pass, disk-backed enumerable
-      valid only during the delivery call. A `length/1` habit passes every capstan
-      test now and then silently consumes a replicant-style single-pass reader once
-      C3 lands. Enumerate exactly once, streaming.
-    * **Dedup uses `Capstan.Gtid.member?/2` — hand-rolling GTID-set membership is
-      unsafe.** A committed GTID may fall inside a non-contiguous set (failover, purge,
-      multi-source), so an ordinal comparison silently re-applies or skips. `Capstan.Gtid`
-      is public contract precisely so no sink author writes interval arithmetic on the
-      effect-once path; `member?/2` is the one correct membership check.
-    * **The checkpoint is a PROCESSED watermark, not a delivery log.** It records
-      every committed GTID the pipeline has processed — delivered *and* filtered
-      (ADR-0003). It does not mean "delivered". Recording only delivered GTIDs would
-      fragment the set unboundedly and stall progress forever during a fully-filtered
-      quiet period; recording processed keeps the set a compact contiguous interval and
-      gives `member?/2` one unambiguous meaning ("already processed").
+  Return a value-free `{:error, reason}` from any callback to halt the pipeline before the
+  checkpoint moves; the same data is delivered again after a restart. The "Delivery and
+  checkpoints" guide explains the checkpoint modes.
   """
 
   @doc """
-  Sink-owned checkpoint read (sink-owned mode only).
+  Returns the position the sink stored with its last write, or `nil` before the first one.
 
-  Returns the durable processed position the sink persisted atomically with its last
-  data write, or `nil` when the sink has never checkpointed. The pipeline resumes from
-  this position; a value-free `{:error, term()}` fails closed rather than resume from a
-  guessed position.
+  Called once at start in sink-owned mode (no `:checkpoint_store`); the pipeline resumes
+  from the returned position. An `{:error, reason}` refuses the start rather than resume
+  from a guessed position.
   """
   @callback checkpoint() :: {:ok, Capstan.Position.t() | nil} | {:error, term()}
 
   @doc """
-  Deliver one committed transaction.
+  Receives one committed transaction.
 
-  Returns `{:ok, position}` — the processed position INCLUDING this transaction — once
-  the sink has durably applied it, or a value-free `{:error, term()}` to halt the
-  pipeline fail-closed without advancing the checkpoint. See the moduledoc: never call
-  `length/1` on `txn.changes`, and dedup only via `Capstan.Gtid.member?/2`.
+  Return `{:ok, txn.position}` once the transaction is durably applied. In sink-owned mode,
+  store `txn.position.gtid_set` in the same atomic write as the data. Return a value-free
+  `{:error, reason}` to halt without advancing the checkpoint.
   """
   @callback handle_transaction(Capstan.Transaction.t()) ::
               {:ok, Capstan.Position.t()} | {:error, term()}
 
   @doc """
-  Deliver one DDL schema change and the processed position that includes it.
+  Receives one DDL statement and the position that includes it.
 
-  Use `Capstan.SchemaChange.objects` and `row_effects` to decide whether this
-  change requires reconciliation. A sink that mirrors tables can return a
-  value-free `{:error, reason}` for an unknown impact or an effect it cannot
-  apply. That stops delivery before Capstan checkpoints the DDL. Return `:ok`
-  once the sink has applied or accepted the change.
+  Use the change's `objects` and `row_effects` to decide whether data you keep needs
+  reconciling. Return `:ok` once the change is applied or accepted, or a value-free
+  `{:error, reason}` for an impact you cannot handle; the pipeline then halts before the
+  statement is checkpointed.
   """
   @callback handle_schema_change(Capstan.SchemaChange.t(), Capstan.Position.t()) ::
               :ok | {:error, term()}
 
   @doc """
-  Deliver one initial-snapshot backfill chunk (C2; required only in snapshot mode).
+  Receives one chunk of an initial snapshot.
 
-  The first argument is a **concrete list** of `%Capstan.Change{op: :snapshot}` — a bounded,
-  fully-materialized chunk (at most one chunk is buffered), NOT the lazy single-pass
-  `Enumerable.t()` of `handle_transaction/1` — so a list here is correct and must not be
-  "widened" to `Enumerable.t()`. A snapshot chunk is **not** a committed transaction: it
-  carries no GTID and no atomicity, which is why it is a distinct callback (routing it
-  through `handle_transaction/1` would fabricate a GTID and break ADR-0001 / `member?/2`).
+  `changes` is a list of `Capstan.Change` structs with `op: :snapshot`, `record` set to the
+  full row and `old_record` set to `nil`. Values use the same terms as streamed records. A
+  chunk is not a transaction and carries no GTID; `meta` identifies the table, the chunk and
+  whether it is the table's last.
 
-  Each snapshot record uses the same column values as streamed records, as described in
-  `Capstan.Change`.
-
-  The `Capstan.Snapshot.Meta` carries only value-free structural identity (schema/table, the
-  chunk's exact GTID position string, chunk sequence, final-chunk flag).
-
-  **Semantics are upsert-by-PK** — a snapshot row may be superseded by a later streamed
-  change, so a compliant sink MUST apply each chunk row as an upsert keyed on its primary
-  key. This is a HARD C2 precondition (the strict-once suppression + the bounded crash-window
-  re-emit both rely on it to converge). Returns `:ok`, or a value-free `{:error, term()}` to
-  halt the pipeline fail-closed.
+  Apply every row as an upsert keyed on the primary key: a streamed change can supersede a
+  snapshot row, and after a crash the last chunk can arrive again. Return `:ok`, or a
+  value-free `{:error, reason}` to halt.
   """
   @callback handle_snapshot([Capstan.Change.t()], Capstan.Snapshot.Meta.t()) ::
               :ok | {:error, term()}
 
   @doc """
-  Batch delivery (C3, `batch: [mode: :sink_owned]`): the batch's delivered units plus
-  its final `%Capstan.Position{}`. The sink applies the batch and persists the position
-  atomically together — the batch effect-once contract, mirroring `handle_transaction/1`
-  in sink-owned mode. Return `{:error, term()}` to halt fail-closed before the
-  checkpoint side; the batch is re-delivered after a restart.
+  Receives one batch of transactions when `batch: [mode: :sink_owned]` is configured.
+
+  `transactions` is a list of `Capstan.Transaction` structs in commit order, and
+  `position` includes all of them. Write the transactions and the position in one atomic
+  write and return `{:ok, position}`, or a value-free `{:error, reason}` to halt before the
+  checkpoint moves; the batch is delivered again after a restart.
   """
   @callback handle_batch([term()], Capstan.Position.t()) ::
               {:ok, Capstan.Position.t()} | {:error, term()}

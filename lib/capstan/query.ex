@@ -1,56 +1,55 @@
 defmodule Capstan.Query do
-  @moduledoc """
-  A `COM_QUERY`-only connection for the initial-snapshot path (C2).
-
-  `Capstan.Connection` is binlog-dump-only — once it issues `COM_BINLOG_DUMP_GTID` the
-  socket carries the replication stream and cannot run a `SELECT`. The snapshot needs a
-  SEPARATE connection to read `information_schema`, capture each chunk's exact GTID under a
-  brief `LOCK TABLES … READ`, and page the chunk rows. `Capstan.Query` is that connection: it
-  reuses the C1 handshake / auth / TLS stack (`Capstan.Protocol.Handshake`) and the C1
-  text-resultset decoder (`Capstan.Protocol.Command`), and exposes the query primitives the
-  `ChunkReader`, `PrimaryKey` introspection, and the bootstrap `P0` read all build on.
-
-  It owns no process. A `%Capstan.Query{}` is a connection HANDLE — an authenticated passive
-  socket plus the pinned source identity — that a caller (the `ChunkReader`, the bootstrap)
-  drives synchronously, exactly as `Capstan.Config.check_preconditions/1` drives a socket.
-
-  ## Source identity (design Ch8)
-
-  A query connection that silently (re)connects to a DIFFERENT replica mid-backfill corrupts
-  the exact-`G` pairing the whole snapshot rests on (the chunk's captured GTID would name a
-  position on a server the chunk rows did not come from). So on EVERY (re)establish the
-  `@@server_uuid` is read and compared to the pinned value; a mismatch fails closed
-  `:snapshot_source_mismatch`. The endpoint + `@@server_uuid` are pinned for the connection's
-  life: the first `establish/1` sets the pin (or verifies it against an
-  `:expected_server_uuid` — the STREAM connection's identity, supplied by the bootstrap), and
-  every `reestablish/1` re-verifies against it. A reconnect that lands on another replica — a
-  VIP failover, a moved DNS record — is caught even though the endpoint string is unchanged.
-
-  ## Preconditions (ADR-0002, extended)
-
-  `establish/1` reuses `Capstan.Config.check_preconditions/1` on the query socket: the six
-  binlog variables gate the query connection exactly as they gate the stream, because
-  `binlog_row_image = FULL` is a HARD reconciliation dependency (a partial after-image would
-  make a stream-delivered change unable to stand in for a suppressed chunk row). A precondition
-  VIOLATION is permanent (reconnecting cannot cure a mis-configured server), so it surfaces its
-  distinct reason without spending the retry budget — the same posture C1 takes.
-
-  ## Retry budget
-
-  A connect/auth failure fails closed `:snapshot_query_connect_failed`. Transient faults are
-  budgeted through `Capstan.CheckpointStore.retry_decision/2` + `permanent_reason?/1` — the
-  shared counter the checkpoint-store and connect-read sites use, so the semantics cannot
-  drift. A permanent connect reason (`:config_invalid`) halts immediately.
-
-  ## Rule 1
-
-  The connection password appears in NO returned term, error, or log emitted here. The struct
-  carries the `connection` keyword (which holds the password) only to reconnect, and the
-  derived `Inspect` renders ONLY the structural identity (`endpoint`, `server_uuid`), never
-  `connection`. Every error is a value-free atom, scrubbed through `Capstan.Error.from/1`; a
-  raised transport error is discarded (it could reference the SQL or a value) in favour of a
-  bare reason. No SQL is ever logged.
-  """
+  # A `COM_QUERY`-only connection for the initial-snapshot path (C2).
+  #
+  # `Capstan.Connection` is binlog-dump-only — once it issues `COM_BINLOG_DUMP_GTID` the
+  # socket carries the replication stream and cannot run a `SELECT`. The snapshot needs a
+  # SEPARATE connection to read `information_schema`, capture each chunk's exact GTID under a
+  # brief `LOCK TABLES … READ`, and page the chunk rows. `Capstan.Query` is that connection: it
+  # reuses the C1 handshake / auth / TLS stack (`Capstan.Protocol.Handshake`) and the C1
+  # text-resultset decoder (`Capstan.Protocol.Command`), and exposes the query primitives the
+  # `ChunkReader`, `PrimaryKey` introspection, and the bootstrap `P0` read all build on.
+  #
+  # It owns no process. A `%Capstan.Query{}` is a connection HANDLE — an authenticated passive
+  # socket plus the pinned source identity — that a caller (the `ChunkReader`, the bootstrap)
+  # drives synchronously, exactly as `Capstan.Config.check_preconditions/1` drives a socket.
+  #
+  # ## Source identity (design Ch8)
+  #
+  # A query connection that silently (re)connects to a DIFFERENT replica mid-backfill corrupts
+  # the exact-`G` pairing the whole snapshot rests on (the chunk's captured GTID would name a
+  # position on a server the chunk rows did not come from). So on EVERY (re)establish the
+  # `@@server_uuid` is read and compared to the pinned value; a mismatch fails closed
+  # `:snapshot_source_mismatch`. The endpoint + `@@server_uuid` are pinned for the connection's
+  # life: the first `establish/1` sets the pin (or verifies it against an
+  # `:expected_server_uuid` — the STREAM connection's identity, supplied by the bootstrap), and
+  # every `reestablish/1` re-verifies against it. A reconnect that lands on another replica — a
+  # VIP failover, a moved DNS record — is caught even though the endpoint string is unchanged.
+  #
+  # ## Preconditions (ADR-0002, extended)
+  #
+  # `establish/1` reuses `Capstan.Config.check_preconditions/1` on the query socket: the six
+  # binlog variables gate the query connection exactly as they gate the stream, because
+  # `binlog_row_image = FULL` is a HARD reconciliation dependency (a partial after-image would
+  # make a stream-delivered change unable to stand in for a suppressed chunk row). A precondition
+  # VIOLATION is permanent (reconnecting cannot cure a mis-configured server), so it surfaces its
+  # distinct reason without spending the retry budget — the same posture C1 takes.
+  #
+  # ## Retry budget
+  #
+  # A connect/auth failure fails closed `:snapshot_query_connect_failed`. Transient faults are
+  # budgeted through `Capstan.CheckpointStore.retry_decision/2` + `permanent_reason?/1` — the
+  # shared counter the checkpoint-store and connect-read sites use, so the semantics cannot
+  # drift. A permanent connect reason (`:config_invalid`) halts immediately.
+  #
+  # ## Rule 1
+  #
+  # The connection password appears in NO returned term, error, or log emitted here. The struct
+  # carries the `connection` keyword (which holds the password) only to reconnect, and the
+  # derived `Inspect` renders ONLY the structural identity (`endpoint`, `server_uuid`), never
+  # `connection`. Every error is a value-free atom, scrubbed through `Capstan.Error.from/1`; a
+  # raised transport error is discarded (it could reference the SQL or a value) in favour of a
+  # bare reason. No SQL is ever logged.
+  @moduledoc false
 
   alias Capstan.CheckpointStore
   alias Capstan.Config

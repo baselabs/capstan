@@ -1,33 +1,32 @@
 defmodule Capstan.Pipeline do
-  @moduledoc """
-  Pipeline entry — the per-mode `Sink` validation and the child-spec wiring for one
-  supervised pipeline (a `Capstan.CheckpointStore` process, a `Capstan.AssemblerServer`,
-  and a `Capstan.Connection`).
-
-  `Capstan.Supervisor` starts these children in order and threads the pids, because the
-  `Connection`'s `:receiver` must be the `AssemblerServer`'s PID. The
-  `Connection` forwards frames with a plain `send/2`, so the receiver is a **PID**: a
-  send to a terminated `AssemblerServer` is a silent no-op, never a raise that could
-  restart a fail-closed pipeline into a livelock. The `Connection` also **monitors** that
-  PID, so the `AssemblerServer`'s fail-closed halt (which stops it without messaging back)
-  is not silent — the `Connection` stops fail-closed on the `:DOWN` instead of streaming
-  into the dead pid. Monitoring detects the death without linking, so neither `:temporary`
-  child restarts into the livelock the plain-`send` avoids.
-
-  ## Per-mode `Sink` callback required-ness
-
-  `Capstan.Sink` declares every callback `@optional_callbacks`; which are REQUIRED
-  depends on the checkpoint mode, enforced here at start-up via `function_exported?/3` so
-  a sink missing a required callback is refused **before** a first-call crash:
-
-    * **lib-owned** (`:checkpoint_store` configured): `handle_transaction/1`.
-    * **sink-owned** (no `:checkpoint_store`): `checkpoint/0` and `handle_transaction/1`.
-    * `handle_schema_change/2` whenever DDL delivery is enabled — in C1 the pipeline
-      ALWAYS delivers self-committing DDL (ADR-0003), so it is required in both modes.
-
-  Both modes run (C1a): lib-owned wires a store child; sink-owned validates
-  `checkpoint/0` here and the `AssemblerServer` seeds from it — no store child.
-  """
+  # Pipeline entry — the per-mode `Sink` validation and the child-spec wiring for one
+  # supervised pipeline (a `Capstan.CheckpointStore` process, a `Capstan.AssemblerServer`,
+  # and a `Capstan.Connection`).
+  #
+  # `Capstan.Supervisor` starts these children in order and threads the pids, because the
+  # `Connection`'s `:receiver` must be the `AssemblerServer`'s PID. The
+  # `Connection` forwards frames with a plain `send/2`, so the receiver is a **PID**: a
+  # send to a terminated `AssemblerServer` is a silent no-op, never a raise that could
+  # restart a fail-closed pipeline into a livelock. The `Connection` also **monitors** that
+  # PID, so the `AssemblerServer`'s fail-closed halt (which stops it without messaging back)
+  # is not silent — the `Connection` stops fail-closed on the `:DOWN` instead of streaming
+  # into the dead pid. Monitoring detects the death without linking, so neither `:temporary`
+  # child restarts into the livelock the plain-`send` avoids.
+  #
+  # ## Per-mode `Sink` callback required-ness
+  #
+  # `Capstan.Sink` declares every callback `@optional_callbacks`; which are REQUIRED
+  # depends on the checkpoint mode, enforced here at start-up via `function_exported?/3` so
+  # a sink missing a required callback is refused **before** a first-call crash:
+  #
+  #   * **lib-owned** (`:checkpoint_store` configured): `handle_transaction/1`.
+  #   * **sink-owned** (no `:checkpoint_store`): `checkpoint/0` and `handle_transaction/1`.
+  #   * `handle_schema_change/2` whenever DDL delivery is enabled — in C1 the pipeline
+  #     ALWAYS delivers self-committing DDL (ADR-0003), so it is required in both modes.
+  #
+  # Both modes run (C1a): lib-owned wires a store child; sink-owned validates
+  # `checkpoint/0` here and the `AssemblerServer` seeds from it — no store child.
+  @moduledoc false
 
   alias Capstan.AssemblerServer
   alias Capstan.Config

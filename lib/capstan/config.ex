@@ -1,74 +1,73 @@
 defmodule Capstan.Config do
-  @moduledoc """
-  Option validation and the fail-closed server-precondition gate.
-
-  Two clearly separated responsibilities:
-
-    * `validate/1` is **pure** — it normalises the user's `start_link` options and
-      refuses a mis-shaped or unsafe configuration before any socket is opened.
-    * `check_preconditions/1` issues **one** `COM_QUERY` on an already-authenticated
-      socket and refuses to start unless the source's binlog is configured for
-      lossless row-based CDC.
-
-  Two additive C2 helpers share this fail-closed posture: `validate_snapshot/1` (pure —
-  normalises the `:snapshot` block, or `{:ok, nil}` when absent so the pure-C1 path is
-  byte-for-byte unchanged) and `read_server_uuid/1` (the source-identity read reused across
-  BOTH connections, design Q-src / Ch8).
-
-  ## Server preconditions (ADR-0002, extended by ADR-0013)
-
-  `check_preconditions/1` reads six global variables in a single query and refuses
-  with a DISTINCT reason per violation — degraded row decoding silently guesses
-  column identity, so the gate fails closed rather than proceed:
-
-    * `binlog_format` must be `ROW` — else `:binlog_format_not_row`
-    * `binlog_row_image` must be `FULL` — else `:binlog_row_image_not_full`
-    * `binlog_row_metadata` must be `FULL` — else `:binlog_row_metadata_not_full`
-    * `binlog_row_value_options` must be empty (`""` = full JSON, not `PARTIAL_JSON`)
-      — else `:binlog_row_value_options_not_empty`
-    * `gtid_mode` must be `ON` — else `:gtid_mode_not_on`
-    * `log_bin` must be enabled (text `"1"`) — else `:binlog_disabled`
-
-  `log_bin` (ADR-0013) closes a hole the five-variable gate cannot see on managed
-  sources: AWS documents that an Aurora cluster group set `binlog_format=OFF` "disables
-  the `log_bin` session variable … which in turn resets the `binlog_format` session
-  variable to the default value of `ROW`" — so a binlog-disabled Aurora still answers
-  `binlog_format=ROW`, and only `log_bin` names the condition before the dump. On a
-  self-managed server the same check catches `--skip-log-bin`. A boolean flag's text
-  form over the simple-query protocol is `"1"`/`"0"` (OBSERVED live on MySQL 8.0.46;
-  `SHOW VARIABLES` renders `ON`/`OFF`, `SELECT @@log_bin` does not), so the enabled
-  literal is `"1"` — anything else, including a future engine's rendering, refuses
-  value-free with the variable's name in the reason.
-
-  `binlog_transaction_compression` is deliberately NOT gated: compression is
-  source-unilateral (a consumer cannot opt out; MySQL 8.0.20+) and capstan
-  CONSUMES compressed transactions — the pure-Elixir zstd decoder inflates each
-  `TRANSACTION_PAYLOAD` event (ADR-0011's consume arm; `Capstan.Zstd`). A
-  malformed or non-ZSTD payload still halts fail-closed at decode time.
-
-  MySQL simple-query results are **all text strings**, so every value is compared as
-  text against the expected literal and never coerced to a typed term — an empty
-  `binlog_row_value_options` arrives as `""`, not `nil` or `0`.
-
-  ## TLS verification posture (ADR-0002)
-
-  `ssl` defaults **true**. Peer verification is an explicit operator choice, never a
-  silent default: with TLS on, `ssl_opts` must carry EITHER a `cacertfile`/`cacerts`
-  OR an explicit `verify:`. Given neither, `validate/1` fails closed with
-  `:tls_verification_unspecified` rather than let OTP's `verify_peer` default select
-  a posture nobody chose. This mirrors the guard `Capstan.Protocol.Handshake` applies
-  at connect time, moved to config time so a bad TLS configuration is refused before
-  any socket is opened.
-
-  **Authenticated TLS against MySQL's auto-generated certificate.** A `cacertfile`
-  alone drives `verify: :verify_peer`, but MySQL's auto-generated server certificate
-  is self-signed with CN `…Auto_Generated_Server_Certificate` and no SAN, so
-  `verify_peer`'s hostname check fails against an address such as `127.0.0.1`. An
-  operator taking the authenticated route must ALSO pass
-  `server_name_indication: :disable` in `ssl_opts` — the chain is verified, the
-  hostname is not (VERIFY_CA semantics). `validate/1` does NOT inject this: that would
-  silently weaken every `cacertfile` user, so the operator supplies it deliberately.
-  """
+  # Option validation and the fail-closed server-precondition gate.
+  #
+  # Two clearly separated responsibilities:
+  #
+  #   * `validate/1` is **pure** — it normalises the user's `start_link` options and
+  #     refuses a mis-shaped or unsafe configuration before any socket is opened.
+  #   * `check_preconditions/1` issues **one** `COM_QUERY` on an already-authenticated
+  #     socket and refuses to start unless the source's binlog is configured for
+  #     lossless row-based CDC.
+  #
+  # Two additive C2 helpers share this fail-closed posture: `validate_snapshot/1` (pure —
+  # normalises the `:snapshot` block, or `{:ok, nil}` when absent so the pure-C1 path is
+  # byte-for-byte unchanged) and `read_server_uuid/1` (the source-identity read reused across
+  # BOTH connections, design Q-src / Ch8).
+  #
+  # ## Server preconditions (ADR-0002, extended by ADR-0013)
+  #
+  # `check_preconditions/1` reads six global variables in a single query and refuses
+  # with a DISTINCT reason per violation — degraded row decoding silently guesses
+  # column identity, so the gate fails closed rather than proceed:
+  #
+  #   * `binlog_format` must be `ROW` — else `:binlog_format_not_row`
+  #   * `binlog_row_image` must be `FULL` — else `:binlog_row_image_not_full`
+  #   * `binlog_row_metadata` must be `FULL` — else `:binlog_row_metadata_not_full`
+  #   * `binlog_row_value_options` must be empty (`""` = full JSON, not `PARTIAL_JSON`)
+  #     — else `:binlog_row_value_options_not_empty`
+  #   * `gtid_mode` must be `ON` — else `:gtid_mode_not_on`
+  #   * `log_bin` must be enabled (text `"1"`) — else `:binlog_disabled`
+  #
+  # `log_bin` (ADR-0013) closes a hole the five-variable gate cannot see on managed
+  # sources: AWS documents that an Aurora cluster group set `binlog_format=OFF` "disables
+  # the `log_bin` session variable … which in turn resets the `binlog_format` session
+  # variable to the default value of `ROW`" — so a binlog-disabled Aurora still answers
+  # `binlog_format=ROW`, and only `log_bin` names the condition before the dump. On a
+  # self-managed server the same check catches `--skip-log-bin`. A boolean flag's text
+  # form over the simple-query protocol is `"1"`/`"0"` (OBSERVED live on MySQL 8.0.46;
+  # `SHOW VARIABLES` renders `ON`/`OFF`, `SELECT @@log_bin` does not), so the enabled
+  # literal is `"1"` — anything else, including a future engine's rendering, refuses
+  # value-free with the variable's name in the reason.
+  #
+  # `binlog_transaction_compression` is deliberately NOT gated: compression is
+  # source-unilateral (a consumer cannot opt out; MySQL 8.0.20+) and capstan
+  # CONSUMES compressed transactions — the pure-Elixir zstd decoder inflates each
+  # `TRANSACTION_PAYLOAD` event (ADR-0011's consume arm; `Capstan.Zstd`). A
+  # malformed or non-ZSTD payload still halts fail-closed at decode time.
+  #
+  # MySQL simple-query results are **all text strings**, so every value is compared as
+  # text against the expected literal and never coerced to a typed term — an empty
+  # `binlog_row_value_options` arrives as `""`, not `nil` or `0`.
+  #
+  # ## TLS verification posture (ADR-0002)
+  #
+  # `ssl` defaults **true**. Peer verification is an explicit operator choice, never a
+  # silent default: with TLS on, `ssl_opts` must carry EITHER a `cacertfile`/`cacerts`
+  # OR an explicit `verify:`. Given neither, `validate/1` fails closed with
+  # `:tls_verification_unspecified` rather than let OTP's `verify_peer` default select
+  # a posture nobody chose. This mirrors the guard `Capstan.Protocol.Handshake` applies
+  # at connect time, moved to config time so a bad TLS configuration is refused before
+  # any socket is opened.
+  #
+  # **Authenticated TLS against MySQL's auto-generated certificate.** A `cacertfile`
+  # alone drives `verify: :verify_peer`, but MySQL's auto-generated server certificate
+  # is self-signed with CN `…Auto_Generated_Server_Certificate` and no SAN, so
+  # `verify_peer`'s hostname check fails against an address such as `127.0.0.1`. An
+  # operator taking the authenticated route must ALSO pass
+  # `server_name_indication: :disable` in `ssl_opts` — the chain is verified, the
+  # hostname is not (VERIFY_CA semantics). `validate/1` does NOT inject this: that would
+  # silently weaken every `cacertfile` user, so the operator supplies it deliberately.
+  @moduledoc false
 
   alias Capstan.Protocol.Command
   alias Capstan.Protocol.Packet

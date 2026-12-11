@@ -1,73 +1,72 @@
 defmodule Capstan.Snapshot.PrimaryKey do
-  @moduledoc """
-  The order-faithful primary-key core of the initial snapshot (C2, design Ch3/Ch4).
-
-  A chunk pages by `ORDER BY pk` in MySQL while the cursor-gate classifies streamed
-  changes by `k ≤ cursor` in Elixir. For that pairing to be correct — no silently
-  mis-classified change (delivered vs suppressed → gap/dup) — the PK's Elixir term-order
-  MUST provably match MySQL's `ORDER BY`. This module enforces that with a **positive type
-  allowlist** and supplies the two operations the coordinator needs on PK values:
-
-    * `canonical/2` — the **equality** form for the sink ledger. Canonicalization happens
-      in Elixir (reconciliation-equality), NOT MySQL collation. The text-protocol string
-      form of a PK (a chunk read) and the binlog-decoded integer/binary form (a streamed
-      change) canonicalize to the SAME term, so the ledger reconciles a chunk row against a
-      streamed change to the same key.
-    * `compare/2` — the **ordering** for the cursor-gate (`k ≤ cursor`). Over the allowlist
-      it is exactly MySQL `ORDER BY`: integers order numerically, `BINARY`/`VARBINARY` order
-      byte-wise (shorter prefix first), and composites order lexicographically as tuples
-      (matching MySQL row-value ORDER BY).
-
-  ## The positive allowlist (Ch3.2 / Ch4; the string arm is ADR-0012)
-
-  ACCEPT the types whose comparison against MySQL `ORDER BY` is provably faithful:
-
-    * signed/unsigned integer — `TINYINT`/`SMALLINT`/`MEDIUMINT`/`INT`/`BIGINT`
-    * `BINARY` / `VARBINARY` (byte-ordered)
-    * `CHAR` / `VARCHAR` — collation-ordered, with **the server as the only collation
-      oracle**: a string PK's canonical form is its collation WEIGHT BYTES (probe-proven:
-      weight-byte order == `ORDER BY` for `ai_ci`, both `_bin` weight forms, PAD SPACE over
-      distinct keys, multi-level `as_cs`, and composites). The chunk read selects
-      `WEIGHT_STRING(pk)` alongside the row; the stream side resolves weights through
-      `resolve_weights/4` (a COLLATE-pinned `CONVERT(X'..' USING charset)` introducer over the
-      binlog's raw column bytes — an unpinned introducer computes the charset-DEFAULT
-      collation's weights, a different order space). Distinct PK values are collation-distinct
-      by the PK constraint itself, so weights are a faithful key identity.
-    * composites of the above (tuple compare; a string position compares by its weight)
-
-  REFUSE everything else with `:snapshot_pk_unsupported_type`:
-
-    * the TEXT family — order semantics are consistent, but a TEXT prefix PK pays a measured
-      **filesort per chunk page** (`Using filesort` vs VARCHAR's `Using index`;
-      `probe/collation_weight_probe.exs` Q6b) — superlinear backfill.
-    * `ENUM`/`SET` — the column's `ORDER BY` is member-position order and its column weights
-      are position-based, while any stream-side introducer computes STRING weights — two
-      disagreeing order spaces, no uniform mechanism (probe Q13).
-    * `DECIMAL`/`DOUBLE`/`FLOAT`/`DATE`/`DATETIME`/temporal and any other type — their
-      Elixir term-order diverges from MySQL.
-
-  ## BIGINT UNSIGNED across 2^63 (Ch3.1)
-
-  An unsigned 64-bit PK spans `[0, 2^64)`. A signed-wrap decoder reads the high half as
-  negative (`2^63 → -2^63`, `2^64-1 → -1`), so it would order `2^63…` *before* `0…` and the
-  cursor-gate would mis-classify a high-half key. `canonical/2` decodes to the TRUE unsigned
-  value: a text form parses directly, and a raw integer that arrived signed-wrapped (a
-  negative for an unsigned column) is normalized back into `[0, 2^width)`.
-
-  ## No PK → fail closed
-
-  `introspect/2` reads `information_schema` for the PRIMARY KEY. A table with no PK accepts
-  a UNIQUE key fallback ONLY IF **every** column of that key is `NOT NULL` — a nullable
-  unique-key column admits NULL-keyed rows that `WHERE k > cursor` never selects (a silent
-  gap, Ch3.3), so such a key is refused `:snapshot_table_no_primary_key`. A table with
-  neither is refused the same way.
-
-  ## Rule 1
-
-  No PK value is ever logged or telemetered here. Errors are value-free atoms. The
-  `information_schema` queries embed only the schema/table (structural identity — the same
-  fields telemetry may carry), never a row value, and are escaped as SQL string literals.
-  """
+  # The order-faithful primary-key core of the initial snapshot (C2, design Ch3/Ch4).
+  #
+  # A chunk pages by `ORDER BY pk` in MySQL while the cursor-gate classifies streamed
+  # changes by `k ≤ cursor` in Elixir. For that pairing to be correct — no silently
+  # mis-classified change (delivered vs suppressed → gap/dup) — the PK's Elixir term-order
+  # MUST provably match MySQL's `ORDER BY`. This module enforces that with a **positive type
+  # allowlist** and supplies the two operations the coordinator needs on PK values:
+  #
+  #   * `canonical/2` — the **equality** form for the sink ledger. Canonicalization happens
+  #     in Elixir (reconciliation-equality), NOT MySQL collation. The text-protocol string
+  #     form of a PK (a chunk read) and the binlog-decoded integer/binary form (a streamed
+  #     change) canonicalize to the SAME term, so the ledger reconciles a chunk row against a
+  #     streamed change to the same key.
+  #   * `compare/2` — the **ordering** for the cursor-gate (`k ≤ cursor`). Over the allowlist
+  #     it is exactly MySQL `ORDER BY`: integers order numerically, `BINARY`/`VARBINARY` order
+  #     byte-wise (shorter prefix first), and composites order lexicographically as tuples
+  #     (matching MySQL row-value ORDER BY).
+  #
+  # ## The positive allowlist (Ch3.2 / Ch4; the string arm is ADR-0012)
+  #
+  # ACCEPT the types whose comparison against MySQL `ORDER BY` is provably faithful:
+  #
+  #   * signed/unsigned integer — `TINYINT`/`SMALLINT`/`MEDIUMINT`/`INT`/`BIGINT`
+  #   * `BINARY` / `VARBINARY` (byte-ordered)
+  #   * `CHAR` / `VARCHAR` — collation-ordered, with **the server as the only collation
+  #     oracle**: a string PK's canonical form is its collation WEIGHT BYTES (probe-proven:
+  #     weight-byte order == `ORDER BY` for `ai_ci`, both `_bin` weight forms, PAD SPACE over
+  #     distinct keys, multi-level `as_cs`, and composites). The chunk read selects
+  #     `WEIGHT_STRING(pk)` alongside the row; the stream side resolves weights through
+  #     `resolve_weights/4` (a COLLATE-pinned `CONVERT(X'..' USING charset)` introducer over the
+  #     binlog's raw column bytes — an unpinned introducer computes the charset-DEFAULT
+  #     collation's weights, a different order space). Distinct PK values are collation-distinct
+  #     by the PK constraint itself, so weights are a faithful key identity.
+  #   * composites of the above (tuple compare; a string position compares by its weight)
+  #
+  # REFUSE everything else with `:snapshot_pk_unsupported_type`:
+  #
+  #   * the TEXT family — order semantics are consistent, but a TEXT prefix PK pays a measured
+  #     **filesort per chunk page** (`Using filesort` vs VARCHAR's `Using index`;
+  #     `probe/collation_weight_probe.exs` Q6b) — superlinear backfill.
+  #   * `ENUM`/`SET` — the column's `ORDER BY` is member-position order and its column weights
+  #     are position-based, while any stream-side introducer computes STRING weights — two
+  #     disagreeing order spaces, no uniform mechanism (probe Q13).
+  #   * `DECIMAL`/`DOUBLE`/`FLOAT`/`DATE`/`DATETIME`/temporal and any other type — their
+  #     Elixir term-order diverges from MySQL.
+  #
+  # ## BIGINT UNSIGNED across 2^63 (Ch3.1)
+  #
+  # An unsigned 64-bit PK spans `[0, 2^64)`. A signed-wrap decoder reads the high half as
+  # negative (`2^63 → -2^63`, `2^64-1 → -1`), so it would order `2^63…` *before* `0…` and the
+  # cursor-gate would mis-classify a high-half key. `canonical/2` decodes to the TRUE unsigned
+  # value: a text form parses directly, and a raw integer that arrived signed-wrapped (a
+  # negative for an unsigned column) is normalized back into `[0, 2^width)`.
+  #
+  # ## No PK → fail closed
+  #
+  # `introspect/2` reads `information_schema` for the PRIMARY KEY. A table with no PK accepts
+  # a UNIQUE key fallback ONLY IF **every** column of that key is `NOT NULL` — a nullable
+  # unique-key column admits NULL-keyed rows that `WHERE k > cursor` never selects (a silent
+  # gap, Ch3.3), so such a key is refused `:snapshot_table_no_primary_key`. A table with
+  # neither is refused the same way.
+  #
+  # ## Rule 1
+  #
+  # No PK value is ever logged or telemetered here. Errors are value-free atoms. The
+  # `information_schema` queries embed only the schema/table (structural identity — the same
+  # fields telemetry may carry), never a row value, and are escaped as SQL string literals.
+  @moduledoc false
 
   import Bitwise
 

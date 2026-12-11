@@ -1,13 +1,16 @@
 defmodule Capstan.Snapshot.Meta do
   @moduledoc """
-  The value-free metadata delivered alongside a snapshot chunk to
+  Identifies one snapshot chunk, as the second argument of
   `c:Capstan.Sink.handle_snapshot/2`.
 
-  Carries only structural identity — the schema/table, the chunk sequence number, the
-  chunk's exact GTID position string `g` (captured under the brief per-chunk lock), and
-  whether this is the final chunk of the table. **No field holds a row value** (Rule 1),
-  so the whole struct is safe to inspect/log. `g` is a canonical GTID-set string
-  (`Capstan.Gtid` form), never a row value.
+  | Field | Meaning |
+  | --- | --- |
+  | `schema`, `table` | the table the chunk came from |
+  | `chunk_seq` | the chunk's sequence number, counted by the reader for its table |
+  | `g` | the GTID set read under the chunk's lock, a `Capstan.Gtid` string |
+  | `final_chunk?` | `true` on the table's last chunk |
+
+  No field holds a row value, so the struct is safe to log.
   """
 
   @type t :: %__MODULE__{

@@ -1,13 +1,12 @@
 defmodule Capstan.Zstd.Fse do
-  @moduledoc """
-  FSE (Finite State Entropy) decoding for zstd (RFC 8878 §4.1): the normalized
-  probability table description (forward bitstream), the decoding-table
-  construction, and one decode step.
-
-  A table cell is `{symbol, nb_bits, new_state_base}`; decoding reads `symbol`
-  from the current state and computes the next state as
-  `new_state_base + read_bits(nb_bits)` (a reverse reader).
-  """
+  # FSE (Finite State Entropy) decoding for zstd (RFC 8878 §4.1): the normalized
+  # probability table description (forward bitstream), the decoding-table
+  # construction, and one decode step.
+  #
+  # A table cell is `{symbol, nb_bits, new_state_base}`; decoding reads `symbol`
+  # from the current state and computes the next state as
+  # `new_state_base + read_bits(nb_bits)` (a reverse reader).
+  @moduledoc false
 
   import Bitwise
 

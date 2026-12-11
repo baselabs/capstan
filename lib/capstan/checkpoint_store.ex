@@ -1,43 +1,27 @@
 defmodule Capstan.CheckpointStore do
   @moduledoc """
-  The lib-owned checkpoint persistence contract.
+  The behavior for a store that keeps a pipeline's checkpoint, the GTID set of every
+  transaction capstan has processed.
 
-  A checkpoint store persists **exactly one value** per pipeline identity: the
-  processed `gtid_set` STRING. `file`/`pos` are never persisted — they are diagnostic
-  only and are derived on read (`Capstan.Position.from_persisted/1` restores them as
-  `nil`). Because the callback surface only ever sees the persisted string, an
-  implementation *cannot* accidentally persist `file`/`pos`; there is exactly one
-  durable value and no two-representation divergence to occur on.
+  Configure one with `checkpoint_store: [module: MyStore, options: [...]]`. Capstan
+  starts it as a child with `MyStore.start_link(options)` and passes the returned pid to
+  `c:read/1` and `c:write/2`. The store keeps exactly one value per pipeline: the GTID set
+  string. Binlog file and offset are never stored.
 
-  The checkpoint is a **processed** watermark (ADR-0003): it records every committed
-  GTID the pipeline has processed, delivered or filtered — see `Capstan.Sink`.
+  | Function | Returns |
+  | --- | --- |
+  | `start_link(options)` | `{:ok, pid}`; called once per pipeline start |
+  | `c:read/1` | `{:ok, gtid_set}`, `{:ok, nil}` before the first write, or `{:error, reason}` |
+  | `c:write/2` | `:ok` once the set is durable, or `{:error, reason}` |
 
-  ## Behaviour
+  Write idempotently: writing the same set twice must equal writing it once. The checkpoint
+  records every processed transaction, delivered or filtered (ADR-0003), so it can move
+  past transactions your sink never received.
 
-  An implementation persists and reads back the `gtid_set` string for one pipeline:
-
-    * `c:read/1` — `{:ok, gtid_set | nil}` (`nil` = never written) or a value-free
-      `{:error, term()}`.
-    * `c:write/2` — durably store the `gtid_set` string (idempotent: writing the same
-      value twice is indistinguishable from writing it once) or `{:error, term()}`.
-
-  `Capstan.CheckpointStore.InMemory` is a process-lifetime reference implementation
-  for tests and ephemeral pipelines — it is NOT durable across a restart.
-
-  ## Position boundary
-
-  `read_position/2` and `write_position/3` bridge `Capstan.Position` and the persisted
-  string through `Capstan.Position.to_persisted/1` and `from_persisted/1`. They are the
-  one place the persist boundary is applied, so a caller advancing the checkpoint never
-  hand-rolls it and can never leak `file`/`pos`.
-
-  ## Retry budget
-
-  `default_max_retries/0`, `retry_decision/2`, and `permanent_reason?/1` mirror
-  `replicant/lib/replicant/checkpoint_store.ex` so a store fault is retried a bounded
-  number of times and then halts fail-closed, with the same counter semantics the
-  connect-read and mid-stream write sites share (they cannot drift). A *permanent*
-  reason halts immediately without spending the budget.
+  A failed write is retried up to `default_max_retries/0` times, then the pipeline halts
+  with `:checkpoint_write_failed`. `Capstan.CheckpointStore.InMemory` keeps the set only
+  for the life of its process; use it for tests and demos, never in production. The
+  "Write an idempotent sink" guide has a database-backed store.
   """
 
   alias Capstan.Position
@@ -52,8 +36,8 @@ defmodule Capstan.CheckpointStore do
   @callback read(store()) :: {:ok, String.t() | nil} | {:error, term()}
 
   @doc """
-  Durably persist `gtid_set` for this pipeline. Idempotent — re-writing the same value
-  is a no-op-equivalent. Returns `:ok` or a value-free error.
+  Durably persist `gtid_set` for this pipeline. Idempotent: writing the same value
+  again changes nothing. Returns `:ok` or a value-free error.
   """
   @callback write(store(), gtid_set :: String.t()) :: :ok | {:error, term()}
 
@@ -66,9 +50,8 @@ defmodule Capstan.CheckpointStore do
   @doc """
   The shared retry decision: `:retry` while `attempt < max_retries`, else `:halt`.
 
-  `attempt` is the count of retries ALREADY made (`0` on the first fault). `max_retries:
-  0` ⇒ always `:halt` (halt-now opt-out). Mirrors
-  `replicant/lib/replicant/checkpoint_store.ex:319-320`.
+  `attempt` is the count of retries already made (`0` on the first fault). With
+  `max_retries` set to `0` the result is always `:halt`.
   """
   @spec retry_decision(non_neg_integer(), non_neg_integer()) :: :retry | :halt
   def retry_decision(attempt, max_retries) when attempt < max_retries, do: :retry
@@ -78,7 +61,7 @@ defmodule Capstan.CheckpointStore do
   True when a store-fault reason is PERMANENT (retrying cannot fix it) and must halt
   immediately without spending the retry budget.
 
-  `:config_invalid` — a mis-shaped store configuration — is permanent. Every other
+  `:config_invalid`, a malformed store configuration, is permanent. Every other
   reason is transient at the value-free boundary (a momentary blip and a wrong-host
   misconfig are indistinguishable here), so it is retried, then halted.
   """
@@ -114,12 +97,10 @@ defmodule Capstan.CheckpointStore do
 
   defmodule InMemory do
     @moduledoc """
-    A process-lifetime `Capstan.CheckpointStore` reference implementation.
+    A `Capstan.CheckpointStore` that keeps the checkpoint in an `Agent`, for tests and demos.
 
-    Backed by an `Agent` holding one pipeline's `gtid_set` string (`nil` until first
-    written). It is durable only for the life of the process — a restart loses the
-    checkpoint — so it is intended for tests and ephemeral pipelines, **never** as a
-    production durable store.
+    The checkpoint lasts only as long as the process: a restart loses it and the next
+    start replays from the beginning of the retained binlog. Never use it in production.
     """
     @behaviour Capstan.CheckpointStore
 

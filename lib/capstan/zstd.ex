@@ -1,30 +1,29 @@
 defmodule Capstan.Zstd do
-  @moduledoc """
-  Pure-Elixir zstd frame decompressor (RFC 8878) — built to inflate MySQL
-  `TRANSACTION_PAYLOAD_EVENT` bodies (`binlog_transaction_compression=ON`,
-  ADR-0011). Decode only; no NIF, no compression (ADR-0008).
-
-  The contract is **byte-exact or fail closed**: every corruption signal the
-  RFC names (bad magic, a set reserved bit, an unknown block type, a
-  distribution overflow, a sequence bitstream not fully consumed, an offset
-  outside the decoded window, a Frame_Content_Size mismatch, a
-  content-checksum mismatch) returns `{:error, reason}` — never silently
-  mis-decoded bytes. Conformance is proven against real MySQL-produced frames
-  inflated by the reference `zstd` binary (`test/capstan/zstd_test.exs`),
-  never self-signed fixtures.
-
-  ## Scope decisions (all fail-closed)
-
-    * Dictionaries are refused (`:dictionary_unsupported`) — a dictionary ID
-      in the frame header means the frame references out-of-band content
-      capstan does not have; guessing is the silent-corruption class this
-      module exists to prevent.
-    * The XXH64 content checksum (RFC §3.1.1), when the frame carries one, is
-      VERIFIED — a present integrity signal is never skipped.
-    * Whole-frame in-memory decode: the output accumulator IS the window, so
-      an offset is valid iff it is positive and within the bytes decoded so
-      far and under the declared Window_Size.
-  """
+  # Pure-Elixir zstd frame decompressor (RFC 8878) — built to inflate MySQL
+  # `TRANSACTION_PAYLOAD_EVENT` bodies (`binlog_transaction_compression=ON`,
+  # ADR-0011). Decode only; no NIF, no compression (ADR-0008).
+  #
+  # The contract is **byte-exact or fail closed**: every corruption signal the
+  # RFC names (bad magic, a set reserved bit, an unknown block type, a
+  # distribution overflow, a sequence bitstream not fully consumed, an offset
+  # outside the decoded window, a Frame_Content_Size mismatch, a
+  # content-checksum mismatch) returns `{:error, reason}` — never silently
+  # mis-decoded bytes. Conformance is proven against real MySQL-produced frames
+  # inflated by the reference `zstd` binary (`test/capstan/zstd_test.exs`),
+  # never self-signed fixtures.
+  #
+  # ## Scope decisions (all fail-closed)
+  #
+  #   * Dictionaries are refused (`:dictionary_unsupported`) — a dictionary ID
+  #     in the frame header means the frame references out-of-band content
+  #     capstan does not have; guessing is the silent-corruption class this
+  #     module exists to prevent.
+  #   * The XXH64 content checksum (RFC §3.1.1), when the frame carries one, is
+  #     VERIFIED — a present integrity signal is never skipped.
+  #   * Whole-frame in-memory decode: the output accumulator IS the window, so
+  #     an offset is valid iff it is positive and within the bytes decoded so
+  #     far and under the declared Window_Size.
+  @moduledoc false
 
   import Bitwise
 

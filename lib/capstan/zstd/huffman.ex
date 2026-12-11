@@ -1,9 +1,8 @@
 defmodule Capstan.Zstd.Huffman do
-  @moduledoc """
-  zstd Huffman decoding (RFC 8878 §4.2): the weight description (direct nibble
-  form or FSE-compressed), the weight→prefix-code conversion, and the
-  single-table (X1) decode of 1- and 4-stream literal blocks.
-  """
+  # zstd Huffman decoding (RFC 8878 §4.2): the weight description (direct nibble
+  # form or FSE-compressed), the weight→prefix-code conversion, and the
+  # single-table (X1) decode of 1- and 4-stream literal blocks.
+  @moduledoc false
 
   import Bitwise
 

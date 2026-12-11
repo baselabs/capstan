@@ -1,11 +1,15 @@
 defmodule Capstan.Gtid do
   @moduledoc """
-  MySQL GTID-set algebra — the dedup correctness core.
+  Parses, renders and compares MySQL GTID sets. Use it in a sink to test whether a
+  transaction is already applied.
 
-  A GTID set is the sole authority for replication position (ADR-0001): dedup is
-  set **membership**, never an ordinal comparison. This module is the one place
-  GTID-set membership and interval math live, so no consumer — the connection's gap
-  gate, the assembler, or a sink — ever hand-rolls them.
+  A GTID set is the only authority for a replication position (ADR-0001). Test whether a
+  transaction is applied with `member?/2`; never compare GTID numbers, because a set can
+  have gaps.
+
+      applied = Capstan.Gtid.parse(stored_gtid_set)
+      [uuid, gno] = String.split(txn.gtid, ":")
+      Capstan.Gtid.member?(applied, {uuid, String.to_integer(gno)})
 
   ## String format (MySQL canonical, INCLUSIVE bounds)
 
@@ -13,21 +17,20 @@ defmodule Capstan.Gtid do
   `<uuid>:<interval>[:<interval>...]`; an interval is a single number `N` or an
   inclusive range `N-M` with `M >= N`. `""` is the empty set. A UUID is the 36-char
   hyphenated hex form; GNOs are integers `>= 1`. Ranges are inclusive: `uuid:1-11`
-  is GTIDs 1..11 and `uuid:7` is `uuid:7-7`. Multi-source sets are supported —
+  is GTIDs 1..11 and `uuid:7` is `uuid:7-7`. A set can hold several sources:
   several UUID entries in one string.
 
   `render/1` produces the canonical form: UUIDs lower-cased and ordered
   lexicographically, intervals within a UUID sorted ascending and coalesced (merged
   where overlapping or adjacent), single-element intervals rendered as `N`. Parsing
-  normalises to this form, so `parse |> render` is idempotent and, for any already
+  normalizes to this form, so `parse |> render` is idempotent and, for any already
   canonical string `s`, `s |> parse |> render == s`.
 
   ## Malformed input
 
-  `parse/1` **raises `ArgumentError`** on any string outside the grammar above —
-  a bad UUID, a GNO `< 1` or non-numeric, a descending range, an empty entry. A
-  dedup core must never silently coerce a malformed position into a plausible-but-
-  wrong set, so parsing fails closed rather than guessing.
+  `parse/1` raises `ArgumentError` on any string outside the grammar above:
+  a bad UUID, a GNO `< 1` or non-numeric, a descending range, an empty entry. It never
+  coerces a malformed position into a plausible but wrong set.
 
   ## Single GTID shape
 
@@ -36,9 +39,8 @@ defmodule Capstan.Gtid do
 
   ## Scope
 
-  The bounds here are INCLUSIVE and stay inclusive. The `COM_BINLOG_DUMP_GTID` wire
-  encoding uses an EXCLUSIVE end (`uuid:1-11` -> wire end 12); that conversion belongs to
-  the dump-side encoder (`Capstan.Protocol.Command`) and is deliberately not baked into this module.
+  Bounds here are inclusive. The `COM_BINLOG_DUMP_GTID` wire encoding uses an exclusive end
+  (`uuid:1-11` is sent with end 12); capstan converts at the protocol layer, never here.
   """
 
   @typedoc "A source-server UUID in canonical lower-case 36-char hyphenated form."
@@ -55,7 +57,7 @@ defmodule Capstan.Gtid do
   @typedoc """
   A GTID set. Internally a map from UUID to a sorted, coalesced list of inclusive
   `{low, high}` intervals; a UUID with no live intervals is absent (never `[]`). The
-  representation is canonical by construction — treat it as opaque and build/inspect
+  representation is canonical by construction; treat it as opaque and build/inspect
   it only through this module's functions.
   """
   @opaque t :: %{optional(uuid()) => [interval(), ...]}
@@ -122,8 +124,8 @@ defmodule Capstan.Gtid do
   end
 
   @doc """
-  Set intersection `a ∩ b`, per-UUID. Composes with `subtract/2` for the F1 gap
-  predicate `(gtid_executed − checkpoint) ∩ gtid_purged`.
+  Set intersection `a ∩ b`, per UUID. With `subtract/2` it computes the purged gap
+  `(gtid_executed - checkpoint) ∩ gtid_purged`.
   """
   @spec intersection(t(), t()) :: t()
   def intersection(a, b) do
@@ -146,7 +148,7 @@ defmodule Capstan.Gtid do
 
   @doc """
   Returns the set as a canonical, ordered list of per-source intervals: sources sorted
-  by UUID, and — within each source — intervals sorted ascending and coalesced.
+  by UUID, and within each source, intervals sorted ascending and coalesced.
 
   Bounds stay **INCLUSIVE**, matching the rest of this module. This is the read-side
   accessor the `COM_BINLOG_DUMP_GTID` resume encoder iterates; the exclusive-end wire

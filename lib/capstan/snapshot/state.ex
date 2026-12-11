@@ -1,40 +1,23 @@
 defmodule Capstan.Snapshot.State do
   @moduledoc """
-  The durable snapshot-progress state — one value per pipeline identity, persisted through
-  a `Capstan.SnapshotStore` (mirrors `Capstan.CheckpointStore`'s one-durable-value model).
+  An initial snapshot's progress, the one value a `Capstan.SnapshotStore` keeps per
+  pipeline. Treat it as opaque: store it whole and return it unchanged from
+  `c:Capstan.SnapshotStore.read/1`.
 
-  `status` is the phase (`:initializing` before the `P0` seed lands, `:snapshotting` during
-  the backfill, `:complete` once every table is done — a `:complete` store never
-  re-snapshots). `p0` is the pipeline-global floor GTID position the stream was seeded from
-  (stored so the bootstrap seed is re-runnable and immune to `@@gtid_executed` drift across a
-  bootstrap crash). `tables` maps each `{schema, table}` to its per-table progress:
-  `fingerprint` (structural drift guard), `pk_columns`/`pk_types` (the introspected primary
-  key), `pk_cursor` (`:start` before the first chunk, else the canonical PK of the last
-  backfilled row), `delivered_pk`, and `done?`.
+  | Field | Meaning |
+  | --- | --- |
+  | `status` | `:initializing`, then `:snapshotting`, then `:complete`; a complete snapshot never runs again |
+  | `p0` | the GTID set the stream starts from, stored so a restart reuses it |
+  | `tables` | per-table progress keyed by `{schema, table}` |
 
-  ## `pk_cursor` vs `delivered_pk` — the crash-window delete backstop
+  Each table's progress holds a structural fingerprint, its primary key columns and types,
+  `pk_cursor` (the key of the last row read, or `:start`), `delivered_pk` (the highest key
+  handed to the sink) and `done?`. `delivered_pk` is written before a chunk is delivered and
+  `pk_cursor` after, so after a crash between the two, a streamed delete of a delivered row
+  still reaches the sink.
 
-  Two monotonic PK high-waters, persisted at DIFFERENT points of a chunk emit:
-
-    * `pk_cursor` — the re-read floor, advanced + persisted AFTER the sink `handle_snapshot`
-      `{:ok}`. A crash before this persist rolls it back, so the next chunk re-reads (and
-      re-emits) from here — the bounded at-least-once dup C1 already accepts.
-    * `delivered_pk` — the high-water the sink has RECEIVED, advanced + persisted BEFORE the
-      sink emit. In the crash window (sink `{:ok}` received, `pk_cursor` persist not yet done)
-      it sits AHEAD of the rolled-back `pk_cursor`. The cursor-gate forwards a streamed DELETE
-      of an already-delivered key (`k ≤ delivered_pk`) rather than suppressing it, so a delete
-      landing during that window sweeps the row instead of leaving a permanent phantom.
-
-  In steady state the two are equal; they diverge only across that crash window. Both are
-  `:start` before the first chunk.
-
-  ## Rule 1 (Ch5)
-
-  `pk_cursor`, `delivered_pk`, and `fingerprint` are USER DATA (a row value / a column-derived
-  hash). The `@derive {Inspect, only: [:status, :p0]}` elides the entire `tables` map, so an
-  incidental `inspect/1` (a crash dump, a logger) can never surface a cursor value. The
-  `SnapshotStore` behaviour separately BINDS its implementers to never log/telemeter `write/2`
-  args.
+  The cursors and fingerprint hold user data. Inspecting the struct shows only `status`
+  and `p0`; never log the `tables` map.
   """
 
   @type pk_cursor :: term() | :start

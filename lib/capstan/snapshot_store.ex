@@ -1,45 +1,30 @@
 defmodule Capstan.SnapshotStore do
   @moduledoc """
-  The durable snapshot-progress persistence contract (C2), the sibling of
-  `Capstan.CheckpointStore`.
+  The behavior for a store that keeps an initial snapshot's progress, so a restart resumes
+  the backfill where it stopped.
 
-  A snapshot store persists **exactly one value** per pipeline identity: the whole
-  `Capstan.Snapshot.State` (Pinned decision #3) — the phase, the pipeline-global floor `p0`,
-  and the per-`{schema, table}` progress (fingerprint, PK shape, cursor, done flag). This
-  mirrors `CheckpointStore`'s one-durable-value model, so a caller advancing the backfill
-  never hand-rolls the persistence and the two stores stay structurally parallel.
+  Configure one in the snapshot block, `snapshot: [store: [module: MyStore, options: [...]],
+  ...]`. Capstan starts it with `MyStore.start_link(options)` and passes the returned pid to
+  `c:read/1` and `c:write/2`. The store keeps one value per pipeline, a
+  `Capstan.Snapshot.State` struct; store it whole, for example with
+  `:erlang.term_to_binary/1`, and read it back with `:erlang.binary_to_term(bin, [:safe])`.
 
-  The snapshot state is **orthogonal auxiliary state**, never a replication position: it
-  carries no GTID that could become a `Capstan.Gtid.member?/2` dedup floor (ADR-0001). The
-  processed-GTID checkpoint stays the sole authoritative replication position; this store only
-  records "how far the backfill has read".
+  | Function | Returns |
+  | --- | --- |
+  | `start_link(options)` | `{:ok, pid}`; called once per pipeline start |
+  | `c:read/1` | `{:ok, state}`, `{:ok, nil}` before the first write, or `{:error, reason}` |
+  | `c:write/2` | `:ok` once the state is durable, or `{:error, reason}` |
 
-  ## Behaviour
+  Return `{:error, reason}` when a read fails; never `{:ok, nil}`, which restarts the
+  backfill from the first row. The state is not a replication position and carries no GTID;
+  the checkpoint stays the only position (ADR-0001).
 
-    * `c:read/1` — `{:ok, %Capstan.Snapshot.State{} | nil}` (`nil` = never written) or a
-      value-free `{:error, term()}`.
-    * `c:write/2` — durably store the `%State{}` (idempotent: writing the same value twice is
-      indistinguishable from writing it once) or `{:error, term()}`.
+  The state holds user data: each table's cursor is a primary key value. Never log it or
+  attach it to telemetry; persist it to the store and nowhere else.
 
-  A read/write fault **propagates** through `read/2`/`write/3` — it is never collapsed to
-  `{:ok, nil}`. A store that faulted must fail closed: masquerading as "never snapshotted"
-  would make a re-bootstrap re-scan the whole backfill from zero (a silent duplicate).
-  Callers budget the fault with the SHARED `Capstan.CheckpointStore.retry_decision/2` +
-  `permanent_reason?/1` (this store does NOT re-derive the counter), then halt fail-closed
-  (`:snapshot_state_read_failed` / `:snapshot_state_write_failed`).
-
-  ## Rule 1 (Ch5) — binding on every implementation
-
-  The `%State{}` passed to `write/2` holds **USER DATA**: each table's `pk_cursor` is a row
-  value and its `fingerprint` is a column-derived hash. An implementation must **never log**,
-  telemeter, or otherwise emit the `write/2` argument (nor the value returned by `read/1`).
-  Persist it to the durable store and nowhere else. `%Capstan.Snapshot.State`'s derived
-  `Inspect` elides the per-table map, but a store that stringifies or logs the struct through
-  another path would defeat that — so this binding is on the STORE, not only the struct.
-
-  `Capstan.SnapshotStore.InMemory` is a process-lifetime reference implementation for tests
-  and ephemeral pipelines — it is **NOT** durable across a restart, so it must never be used
-  as a production snapshot store.
+  `Capstan.SnapshotStore.InMemory` keeps the state only for the life of its process; use it
+  for tests and demos, never in production. The "Backfill existing rows" guide has a
+  database-backed store.
   """
 
   alias Capstan.Snapshot.State
@@ -54,16 +39,16 @@ defmodule Capstan.SnapshotStore do
   @callback read(store()) :: {:ok, State.t() | nil} | {:error, term()}
 
   @doc """
-  Durably persist the whole `%State{}` for this pipeline. Idempotent — re-writing the same
-  value is a no-op-equivalent. Returns `:ok` or a value-free error. Rule 1: never log or
-  telemeter the argument.
+  Durably persist the whole `%State{}` for this pipeline. Idempotent: writing the same
+  value again changes nothing. Returns `:ok` or a value-free error. Never log the argument
+  or attach it to telemetry.
   """
   @callback write(store(), State.t()) :: :ok | {:error, term()}
 
   @doc """
   Read the snapshot state through `impl`, propagating a fault fail-closed.
 
-  Never collapses `{:error, _}` to `{:ok, nil}` — a faulted store must not read as
+  Never collapses `{:error, _}` to `{:ok, nil}`: a faulted store must not read as
   "never snapshotted". `impl` is the callback module; `store` its handle.
   """
   @spec read(module(), store()) :: {:ok, State.t() | nil} | {:error, term()}
@@ -85,12 +70,10 @@ defmodule Capstan.SnapshotStore do
 
   defmodule InMemory do
     @moduledoc """
-    A process-lifetime `Capstan.SnapshotStore` reference implementation.
+    A `Capstan.SnapshotStore` that keeps the snapshot state in an `Agent`, for tests and demos.
 
-    Backed by an `Agent` holding one pipeline's `%Capstan.Snapshot.State{}` (`nil` until first
-    written). Durable only for the life of the process — a restart loses the snapshot progress
-    — so it is intended for tests and ephemeral pipelines, **never** a production durable
-    store. Rule 1 (Ch5): it holds the state in memory and never logs it.
+    The state lasts only as long as the process: a restart loses it and the backfill starts
+    over. Never use it in production.
     """
     @behaviour Capstan.SnapshotStore
 

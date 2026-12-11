@@ -1,37 +1,36 @@
 defmodule Capstan.Casting.Types do
-  @moduledoc """
-  Casts binlog row images and snapshot query values to Elixir terms. Parses the
-  per-column metadata in a `TABLE_MAP` event.
-
-  This is the silent-wrong-value surface of C1, so the whole module is built around
-  *never emitting a plausible-but-wrong value*. Three failure modes get first-class
-  defence:
-
-    * **Signedness.** Integer width comes from the wire type byte, but *signedness
-      does not* — it rides `TABLE_MAP` optional-metadata TLV type 1. `cast/4` takes the
-      resolved signedness bit as an explicit argument; a `BIGINT UNSIGNED` of
-      `18446744073709551615` must never decode to `-1`.
-    * **`SET` masquerading as `ENUM`.** Both are wire type `254` (`MYSQL_TYPE_STRING`)
-      and are distinguishable only by the STRING metadata pair (byte 0 real-type:
-      `247` = `ENUM`, `248` = `SET`). `SET`'s row image is packed as a bitfield, not an
-      index, so an enum-style decode would be silently wrong. `parse_col_meta/2`
-      unpacks the pair so each caster receives the correct representation.
-    * **Meta-driven widths.** Fractional-second width, decimal precision/scale, blob
-      length-prefix width and string length all come from the metadata, not the type
-      byte. A fixed-width assumption both mis-values the column *and* desynchronises
-      every column after it. `parse_col_meta/2` enumerates every supported type's meta
-      width **explicitly** and fails closed on the rest, rather than guessing with a
-      1-byte fallback (the bug in `probe/mysql_binlog_probe.exs:301-311`).
-
-  ## Fail-closed contract
-
-  Both paths return `{:error, {:unsupported_column_type, detail}}` rather than a
-  value whenever the type, its metadata, or a decoded temporal component is one C1 does
-  not faithfully support. The owner (`Capstan.Assembler`) turns that into a stream halt, exactly as
-  it does for the registry's `{:error, :unmapped_table_id}` — a column C1 cannot decode
-  is never silently dropped or passed through raw. `detail` carries only schema-level
-  facts (wire type byte, column position); never a column value (Rule 1).
-  """
+  # Casts binlog row images and snapshot query values to Elixir terms. Parses the
+  # per-column metadata in a `TABLE_MAP` event.
+  #
+  # This is the silent-wrong-value surface of C1, so the whole module is built around
+  # *never emitting a plausible-but-wrong value*. Three failure modes get first-class
+  # defence:
+  #
+  #   * **Signedness.** Integer width comes from the wire type byte, but *signedness
+  #     does not* — it rides `TABLE_MAP` optional-metadata TLV type 1. `cast/4` takes the
+  #     resolved signedness bit as an explicit argument; a `BIGINT UNSIGNED` of
+  #     `18446744073709551615` must never decode to `-1`.
+  #   * **`SET` masquerading as `ENUM`.** Both are wire type `254` (`MYSQL_TYPE_STRING`)
+  #     and are distinguishable only by the STRING metadata pair (byte 0 real-type:
+  #     `247` = `ENUM`, `248` = `SET`). `SET`'s row image is packed as a bitfield, not an
+  #     index, so an enum-style decode would be silently wrong. `parse_col_meta/2`
+  #     unpacks the pair so each caster receives the correct representation.
+  #   * **Meta-driven widths.** Fractional-second width, decimal precision/scale, blob
+  #     length-prefix width and string length all come from the metadata, not the type
+  #     byte. A fixed-width assumption both mis-values the column *and* desynchronises
+  #     every column after it. `parse_col_meta/2` enumerates every supported type's meta
+  #     width **explicitly** and fails closed on the rest, rather than guessing with a
+  #     1-byte fallback (the bug in `probe/mysql_binlog_probe.exs:301-311`).
+  #
+  # ## Fail-closed contract
+  #
+  # Both paths return `{:error, {:unsupported_column_type, detail}}` rather than a
+  # value whenever the type, its metadata, or a decoded temporal component is one C1 does
+  # not faithfully support. The owner (`Capstan.Assembler`) turns that into a stream halt, exactly as
+  # it does for the registry's `{:error, :unmapped_table_id}` — a column C1 cannot decode
+  # is never silently dropped or passed through raw. `detail` carries only schema-level
+  # facts (wire type byte, column position); never a column value (Rule 1).
+  @moduledoc false
 
   import Bitwise
 

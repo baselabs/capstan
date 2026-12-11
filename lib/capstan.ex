@@ -1,86 +1,30 @@
 defmodule Capstan do
   @moduledoc """
-  Framework-agnostic Elixir CDC consumer for MySQL row-based binary-log replication,
-  delivering committed transactions to a pluggable **sink** with fail-closed,
-  transaction-granularity delivery: the checkpoint advances only after the sink has
-  durably applied a transaction (ADR-0003). In the default lib-owned checkpoint mode this
-  is **at-least-once** — a crash between the sink write and the checkpoint re-delivers the
-  transaction on restart (a bounded duplicate window). **Effect-once** delivery is the
-  sink-owned atomic path — the sink persists its write and the position together via
-  `c:Capstan.Sink.checkpoint/0` (ADR-0004's deferred arm, landed; see "Checkpoint mode"
-  and usage-rules "Sink-owned checkpoint mode").
+  Starts and stops capstan pipelines. A pipeline reads a MySQL source's row-based binary log
+  as a replica and delivers each committed transaction to a `Capstan.Sink` module, recording
+  its progress as a GTID set.
 
-  ## Starting a pipeline
-
-  Configure each pipeline explicitly at `start_link/1` (no global mutable state):
+  Start one with `start_link/1`, or embed it in a supervision tree with
+  `{Capstan, options}`. Each pipeline is configured entirely through its options; capstan
+  keeps no global state.
 
       Capstan.start_link(
         connection: [
-          host: "replica.internal", port: 3306, username: "capstan",
-          password: "…", database: "orders",
-          ssl: true, ssl_opts: [cacertfile: "/etc/ssl/mysql-ca.pem"]  # TLS on by default (ADR-0002)
+          host: "replica.internal",
+          port: 3306,
+          username: "capstan",
+          password: System.fetch_env!("CAPSTAN_PASSWORD"),
+          ssl_opts: [cacertfile: "/etc/myapp/mysql-ca.pem"]
         ],
-        server_id: 1001,                       # replica identity; MUST be unique in the topology
-        sink: MyApp.OrdersSink,                # implements Capstan.Sink
-        checkpoint_store: [module: MyApp.Store],   # lib-owned mode; see below
-        start_position: :checkpoint,           # :checkpoint (default) | %Position{} | :current
-        max_command_retries: 5,
-        heartbeat_period_ms: 15_000,           # liveness: the window MUST exceed the heartbeat
-        stream_timeout_ms: 60_000              # (defaults shown; see "Streaming liveness")
+        server_id: 4242,
+        sink: MyApp.OrdersSink,
+        checkpoint_store: [module: MyApp.CheckpointStore, options: [pipeline: "orders"]],
+        tables: [{"shop", "orders"}]
       )
 
-  `start_link/1` validates the options through `Capstan.Config`, enforces the per-mode
-  `Capstan.Sink` callback required-ness (`Capstan.Pipeline`), and — for a valid
-  configuration — starts a supervised `Capstan.Supervisor` wiring a checkpoint store, a
-  `Capstan.AssemblerServer`, and a `Capstan.Connection`. A bad substrate is refused
-  **before** any socket is opened (a bad config fails start-up, not first delivery).
-
-  ## Checkpoint mode
-
-  **Lib-owned** (default): pass `checkpoint_store: [module: impl, options: keyword()]`,
-  where `impl` is a `Capstan.CheckpointStore` implementation exporting `start_link/1`
-  (e.g. `Capstan.CheckpointStore.InMemory` for tests and ephemeral pipelines). The store
-  is supervised as part of the pipeline.
-
-  **Sink-owned** (C1a): omit `checkpoint_store:` and implement `c:Capstan.Sink.checkpoint/0`
-  — the sink persists its data and the position atomically together and returns the
-  position from `handle_transaction/1`; capstan reads the resume position from
-  `checkpoint/0` and advances in-memory after each durable sink write. Effect-once by
-  construction (see usage-rules "Sink-owned checkpoint mode").
-
-  ## Start position
-
-  `start_position:` accepts three forms. **`:checkpoint`** (default) resumes from the
-  position authority — the checkpoint store (lib-owned) or `c:Capstan.Sink.checkpoint/0`
-  (sink-owned); a fresh authority sends the dump an **empty GTID set**, which requests
-  the server's full retained history — a server that has already purged its earliest
-  logs refuses that dump, halting `:data_gap` (seed the authority with the server's
-  current `@@global.gtid_executed` for a "from now" start; see usage-rules.md). An
-  **explicit `%Capstan.Position{}`** resumes BOTH the dump and the assembler watermark
-  from that position — the operator asserts it is a safe resume point (transactions it
-  already covers are NOT re-delivered; anything after it streams). **`:current`** reads
-  the server's live `@@global.gtid_executed` pre-dump and resumes from it — "start from
-  now" without pre-seeding.
-
-  ## Return values
-
-  `{:ok, supervisor_pid}` on success, or `{:error, reason}` — a value-free atom from
-  `Capstan.Config` (`:server_id_required`, `:config_invalid`,
-  `:tls_verification_unspecified`, `:invalid_liveness_config`, `:unknown_option`),
-  from `Capstan.Pipeline` (`:invalid_sink`,
-  `:sink_missing_handle_transaction`, `:sink_missing_checkpoint`,
-  `:sink_missing_handle_schema_change`, `:sink_missing_handle_snapshot`,
-  `:snapshot_table_not_captured`), or from this module
-  (`:checkpoint_store_required`).
-
-  ## Initial snapshot (C2)
-
-  An optional `snapshot: [tables: […], store: [module: …], chunk_size: 4096]` block enables a
-  consistent backfill of pre-existing rows woven into the running stream. It is **additive**:
-  with no `:snapshot` key the pipeline is pure C1, byte-for-byte unchanged. In snapshot mode the
-  sink must implement `c:Capstan.Sink.handle_snapshot/2` (else `:sink_missing_handle_snapshot`),
-  the snapshot tables must be a subset of the capture allowlist (else
-  `:snapshot_table_not_captured`), and a missing/mis-shaped `store` is refused `:config_invalid`.
+  The guides cover each part of the configuration: "Delivery and checkpoints" for
+  checkpoint modes, batching and start positions, "Initial snapshot" for `snapshot:`,
+  "Connect over TLS" for `ssl_opts`, and "Halts and errors" for every failure reason.
   """
 
   alias Capstan.Config
@@ -88,8 +32,51 @@ defmodule Capstan do
   alias Capstan.Position
 
   @doc """
-  Validate `opts` and start a supervised pipeline. See the moduledoc for the option shape
-  and the value-free `{:error, reason}` set. Returns `{:ok, supervisor_pid}` on success.
+  Validates `opts` and starts a pipeline under a new supervisor.
+
+  Returns `{:ok, supervisor_pid}`, or `{:error, reason}` with a value-free reason when the
+  options are invalid or a start-up step fails; the reasons are listed in the "Halts and
+  errors" guide. A returned pid means the options were accepted. The streaming connection
+  to the source is made afterwards, so a wrong host, password or server setting appears as
+  a halt and a `[:capstan, :connection, :halt]` event, not as an error here.
+  `start_position: :current` and the initial snapshot's bootstrap read from the source
+  during the call and return their failures here.
+
+  ## Options
+
+    * `:connection` (required) - a keyword list:
+      * `:host` (required) - host name or address, a string or charlist.
+      * `:port` (required) - TCP port, `1..65535`.
+      * `:username` (required) - the replication account.
+      * `:password` - defaults to `""`.
+      * `:database` - default schema for the session, or `nil` (the default).
+      * `:ssl` - defaults to `true`.
+      * `:ssl_opts` - `:ssl` client options. With `ssl: true` they must include
+        `:cacertfile`, `:cacerts` or `:verify`.
+      * `:auth_plugins` - accepted authentication plugins, defaults to
+        `[:caching_sha2_password]`; add `:mysql_native_password` to allow it.
+    * `:server_id` (required) - positive integer, unique among the source's replicas.
+    * `:sink` (required) - a module implementing `Capstan.Sink`.
+    * `:checkpoint_store` - `[module: module, options: keyword]`, a
+      `Capstan.CheckpointStore` started with `module.start_link(options)`. Leave it out
+      for sink-owned checkpoints, where the sink implements `c:Capstan.Sink.checkpoint/0`.
+    * `:start_position` - `:checkpoint` (default), `:current` or a `Capstan.Position`.
+    * `:tables` - `:all` (default) or a list of `{schema, table}` string tuples to capture.
+    * `:snapshot` - `[tables: list | :all, store: [module: module, options: keyword],
+      chunk_size: pos_integer]` to backfill existing rows; `chunk_size` defaults to `4096`.
+    * `:batch` - `[max_transactions: pos_integer, flush_ms: pos_integer, mode: :lib_owned |
+      :sink_owned]`; defaults `1000`, `500` and `:lib_owned`. Leave it out to checkpoint
+      every transaction.
+    * `:xa` - `:refuse` (default) or `:track`.
+    * `:max_prepared_transactions` - positive integer, defaults to `10_000`.
+    * `:max_command_retries` - non-negative integer, defaults to `5`.
+    * `:reconnect_backoff` - milliseconds between reconnects, defaults to `1_000`.
+    * `:heartbeat_period_ms` - defaults to `15_000`.
+    * `:stream_timeout_ms` - defaults to `60_000`; must exceed `:heartbeat_period_ms`.
+    * `:id` - the child spec id, defaults to `Capstan`.
+
+  Timer values must be positive integers no greater than `4_294_967_295`. Any other key,
+  at any level, is refused with `:unknown_option`.
   """
   @spec start_link(keyword()) :: {:ok, pid()} | {:error, term()}
   def start_link(opts) when is_list(opts) do
@@ -106,8 +93,9 @@ defmodule Capstan do
   def start_link(_opts), do: {:error, :config_invalid}
 
   @doc """
-  A supervisor child spec, so a pipeline can be embedded in an application's supervision
-  tree: `{Capstan, connection: [...], server_id: ..., sink: ..., checkpoint_store: [...]}`.
+  Returns a child spec, so a pipeline can run in your supervision tree as
+  `{Capstan, options}`. The options are those of `start_link/1`; give each pipeline a
+  distinct `:id` when one supervisor runs several.
   """
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) do

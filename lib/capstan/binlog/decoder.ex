@@ -1,45 +1,44 @@
 defmodule Capstan.Binlog.TableMap do
-  @moduledoc """
-  A fully-decoded MySQL `TABLE_MAP_EVENT` body.
-
-  Ownership is deliberate: `Capstan.Binlog.Decoder` parses the **entire**
-  `TABLE_MAP` body — including the optional-metadata TLVs — into this struct.
-  `Capstan.Binlog.TableRegistry` stores and resolves these; `Capstan.Casting.Types`
-  casts row values against them. Neither re-parses the body, so this struct must
-  carry everything a later value-decode needs.
-
-  ## Fields
-
-    * `table_id` — the numeric table identity a row event references. Unstable across
-      DDL and reused, so resolution is by this id via the registry, never by "most
-      recent map" (ADR-0002).
-    * `schema`, `table` — the qualified table name.
-    * `column_types` — the raw MySQL type byte per column, in order (e.g. `3` = LONG,
-      `254` = STRING/ENUM/SET). ENUM and SET both arrive as `254` and are told apart
-      only via the metadata/TLVs.
-    * `column_metadata` — the type-specific metadata blob, stored **RAW**. It is
-      length-prefixed in the body and consumed here as a single unit; the per-column
-      split needs type-aware widths and belongs to the casting layer
-      (`Capstan.Casting.Types`), **not** here. Splitting it per-column in this module
-      would cross that ownership boundary.
-    * `null_bitmap` — the nullability bitmap over the columns.
-    * `signedness` — optional-metadata TLV type 1: a bitmap over the NUMERIC columns,
-      `1` = UNSIGNED. Signedness is **not** in the type byte; without this a
-      `BIGINT UNSIGNED` of `18446744073709551615` would decode as `-1`. Retained raw
-      because interpreting the bitmap requires the numeric-column ordering the casting
-      layer owns.
-    * `default_charset` / `column_charset` — TLVs 2 and 3 for character and binary
-      columns. TLVs 10 and 11 carry the same layout for ENUM and SET columns.
-    * `column_names` — optional-metadata TLV type 4, in column order (present under
-      `binlog_row_metadata=FULL`).
-    * `set_str_values` — optional-metadata TLV type 5: the allowed string values per
-      `SET` column, in order.
-    * `enum_str_values` — optional-metadata TLV type 6: the allowed string values per
-      `ENUM` column, in order.
-
-  Unknown optional-metadata TLV types (e.g. type 12 `COLUMN_VISIBILITY`, emitted by
-  8.0.46) are scanned past by their length and never cause a failure.
-  """
+  # A fully-decoded MySQL `TABLE_MAP_EVENT` body.
+  #
+  # Ownership is deliberate: `Capstan.Binlog.Decoder` parses the **entire**
+  # `TABLE_MAP` body — including the optional-metadata TLVs — into this struct.
+  # `Capstan.Binlog.TableRegistry` stores and resolves these; `Capstan.Casting.Types`
+  # casts row values against them. Neither re-parses the body, so this struct must
+  # carry everything a later value-decode needs.
+  #
+  # ## Fields
+  #
+  #   * `table_id` — the numeric table identity a row event references. Unstable across
+  #     DDL and reused, so resolution is by this id via the registry, never by "most
+  #     recent map" (ADR-0002).
+  #   * `schema`, `table` — the qualified table name.
+  #   * `column_types` — the raw MySQL type byte per column, in order (e.g. `3` = LONG,
+  #     `254` = STRING/ENUM/SET). ENUM and SET both arrive as `254` and are told apart
+  #     only via the metadata/TLVs.
+  #   * `column_metadata` — the type-specific metadata blob, stored **RAW**. It is
+  #     length-prefixed in the body and consumed here as a single unit; the per-column
+  #     split needs type-aware widths and belongs to the casting layer
+  #     (`Capstan.Casting.Types`), **not** here. Splitting it per-column in this module
+  #     would cross that ownership boundary.
+  #   * `null_bitmap` — the nullability bitmap over the columns.
+  #   * `signedness` — optional-metadata TLV type 1: a bitmap over the NUMERIC columns,
+  #     `1` = UNSIGNED. Signedness is **not** in the type byte; without this a
+  #     `BIGINT UNSIGNED` of `18446744073709551615` would decode as `-1`. Retained raw
+  #     because interpreting the bitmap requires the numeric-column ordering the casting
+  #     layer owns.
+  #   * `default_charset` / `column_charset` — TLVs 2 and 3 for character and binary
+  #     columns. TLVs 10 and 11 carry the same layout for ENUM and SET columns.
+  #   * `column_names` — optional-metadata TLV type 4, in column order (present under
+  #     `binlog_row_metadata=FULL`).
+  #   * `set_str_values` — optional-metadata TLV type 5: the allowed string values per
+  #     `SET` column, in order.
+  #   * `enum_str_values` — optional-metadata TLV type 6: the allowed string values per
+  #     `ENUM` column, in order.
+  #
+  # Unknown optional-metadata TLV types (e.g. type 12 `COLUMN_VISIBILITY`, emitted by
+  # 8.0.46) are scanned past by their length and never cause a failure.
+  @moduledoc false
 
   @typedoc "A decoded `TABLE_MAP_EVENT` body."
   @type t :: %__MODULE__{
@@ -78,48 +77,47 @@ defmodule Capstan.Binlog.TableMap do
 end
 
 defmodule Capstan.Binlog.Decoder do
-  @moduledoc """
-  Per-type binlog event body decoder — the second decode layer, over
-  `Capstan.Binlog.Event`.
-
-  `Capstan.Binlog.Event.parse/1` has already parsed the 19-byte header and verified
-  and stripped the CRC32 trailer. This module dispatches on the event **type byte**
-  and decodes `event.body` into a per-type term. It does **not** re-parse the header
-  or re-verify the CRC.
-
-  ## Return contract
-
-  `decode/1` returns one of three shapes:
-
-    * `{:ok, decoded}` — a recognised event, decoded to its per-type term.
-    * `{:halt, :unsupported_transaction_shape}` — an `XA_PREPARE_LOG_EVENT` (type 38).
-      This is a **fail-closed control signal**, distinct from both success and a
-      decode error, so a consumer that omits a `{:halt, _}` clause crashes loudly
-      rather than silently treating XA rows as a normal event (ADR-0003).
-    * `{:error, reason}` — an event C1 refuses: a malformed/unconsumable
-      transaction payload, or an unknown type byte. An unknown type **fails
-      closed** and is never silently skipped — a dropped event of an
-      unrecognised shape could hide a condition capstan must halt on.
-
-  ## Two silent-failure safety branches (the reason this module is high-Risk)
-
-    * **`ROWS_QUERY_LOG_EVENT` (29)** carries the complete original SQL of the row
-      change with every literal value — a total Rule-1 leak if surfaced. The header
-      is recognised and the body is **discarded**: `decode/1` returns
-      `{:rows_query, :discarded}` and the SQL text never enters the returned term.
-    * **`XA_PREPARE_LOG_EVENT` (38)** halts fail-closed. Its row images ride the
-      *prepare* event and are committed later by a separate `XID` — or discarded by
-      `XA ROLLBACK` — so treating them as committed delivers rolled-back rows
-      effect-once. The halt is keyed purely on the type byte (ADR-0003).
-
-  ## Rule-1 note on QUERY text
-
-  For `QUERY` (2) the SQL text **is** returned — `Capstan.Assembler` inspects it to
-  detect `BEGIN`/`COMMIT` and self-committing DDL terminators. That raw text is
-  Rule-1-sensitive (DDL routinely embeds literals like `DEFAULT 'secret'`) and must
-  never be logged. DDL redaction happens later, at the `%Capstan.SchemaChange{}`
-  boundary (Rule 1), not in this module.
-  """
+  # Per-type binlog event body decoder — the second decode layer, over
+  # `Capstan.Binlog.Event`.
+  #
+  # `Capstan.Binlog.Event.parse/1` has already parsed the 19-byte header and verified
+  # and stripped the CRC32 trailer. This module dispatches on the event **type byte**
+  # and decodes `event.body` into a per-type term. It does **not** re-parse the header
+  # or re-verify the CRC.
+  #
+  # ## Return contract
+  #
+  # `decode/1` returns one of three shapes:
+  #
+  #   * `{:ok, decoded}` — a recognised event, decoded to its per-type term.
+  #   * `{:halt, :unsupported_transaction_shape}` — an `XA_PREPARE_LOG_EVENT` (type 38).
+  #     This is a **fail-closed control signal**, distinct from both success and a
+  #     decode error, so a consumer that omits a `{:halt, _}` clause crashes loudly
+  #     rather than silently treating XA rows as a normal event (ADR-0003).
+  #   * `{:error, reason}` — an event C1 refuses: a malformed/unconsumable
+  #     transaction payload, or an unknown type byte. An unknown type **fails
+  #     closed** and is never silently skipped — a dropped event of an
+  #     unrecognised shape could hide a condition capstan must halt on.
+  #
+  # ## Two silent-failure safety branches (the reason this module is high-Risk)
+  #
+  #   * **`ROWS_QUERY_LOG_EVENT` (29)** carries the complete original SQL of the row
+  #     change with every literal value — a total Rule-1 leak if surfaced. The header
+  #     is recognised and the body is **discarded**: `decode/1` returns
+  #     `{:rows_query, :discarded}` and the SQL text never enters the returned term.
+  #   * **`XA_PREPARE_LOG_EVENT` (38)** halts fail-closed. Its row images ride the
+  #     *prepare* event and are committed later by a separate `XID` — or discarded by
+  #     `XA ROLLBACK` — so treating them as committed delivers rolled-back rows
+  #     effect-once. The halt is keyed purely on the type byte (ADR-0003).
+  #
+  # ## Rule-1 note on QUERY text
+  #
+  # For `QUERY` (2) the SQL text **is** returned — `Capstan.Assembler` inspects it to
+  # detect `BEGIN`/`COMMIT` and self-committing DDL terminators. That raw text is
+  # Rule-1-sensitive (DDL routinely embeds literals like `DEFAULT 'secret'`) and must
+  # never be logged. DDL redaction happens later, at the `%Capstan.SchemaChange{}`
+  # boundary (Rule 1), not in this module.
+  @moduledoc false
 
   alias Capstan.Binlog.{Event, TableMap, TransactionPayload}
   alias Capstan.Protocol.Packet

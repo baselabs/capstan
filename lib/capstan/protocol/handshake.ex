@@ -1,44 +1,43 @@
 defmodule Capstan.Protocol.Handshake do
-  @moduledoc """
-  MySQL connection handshake, authentication and TLS upgrade.
-
-  A pure protocol module: it takes an already-connected `{:gen_tcp, socket}` plus
-  resolved options and drives, in order, the initial-handshake parse, an optional
-  TLS upgrade, and authentication — returning an authenticated, transport-tagged
-  socket (`{:gen_tcp, _}` or `{:ssl, _}`, per `Capstan.Protocol.Packet`) and the
-  negotiated server capabilities. It owns no process, no config validation and no
-  socket lifecycle; `Capstan.Connection` supplies the socket and the options.
-
-  ## Transport posture (design Q6 / Q17)
-
-  TLS is expected to be on by default (the caller passes `ssl: false` to opt out).
-  Peer verification is an **explicit operator choice, never a silent default**: with
-  `ssl: true` the caller must supply EITHER a `cacertfile`/`cacerts` OR an explicit
-  `verify:` in `ssl_opts`. Given neither, `connect/2` fails closed with
-  `:tls_verification_unspecified` rather than silently selecting `verify_none` —
-  OTP would otherwise default to `verify_peer`, which cannot validate MySQL's
-  self-signed auto-generated certificate, and the tempting "fix" is unauthenticated
-  TLS chosen by nobody.
-
-  ## Authentication (design Q6)
-
-  `caching_sha2_password` is the preferred plugin, including its RSA-public-key
-  full-auth path. `mysql_native_password` is honoured only when named in
-  `auth_plugins`; using it logs a deprecation warning (removed in MySQL 9.x).
-
-  The full-auth secret handling is fail-closed: on a full-auth request over TLS the
-  protocol permits the secure-channel fast path (the password crosses the already
-  encrypted channel). Over a plaintext channel the password is **never** sent in
-  the clear — it is XORed with the auth nonce and RSA-OAEP encrypted with the
-  server's public key; if that key cannot be obtained, `connect/2` fails closed
-  with `:insecure_auth_refused`, and a server-supplied key that does not decode
-  fails closed with `:bad_public_key` (never a raise).
-
-  ## Rule 1
-
-  The connection password appears in no returned term, error, or log line emitted
-  by this module.
-  """
+  # MySQL connection handshake, authentication and TLS upgrade.
+  #
+  # A pure protocol module: it takes an already-connected `{:gen_tcp, socket}` plus
+  # resolved options and drives, in order, the initial-handshake parse, an optional
+  # TLS upgrade, and authentication — returning an authenticated, transport-tagged
+  # socket (`{:gen_tcp, _}` or `{:ssl, _}`, per `Capstan.Protocol.Packet`) and the
+  # negotiated server capabilities. It owns no process, no config validation and no
+  # socket lifecycle; `Capstan.Connection` supplies the socket and the options.
+  #
+  # ## Transport posture (design Q6 / Q17)
+  #
+  # TLS is expected to be on by default (the caller passes `ssl: false` to opt out).
+  # Peer verification is an **explicit operator choice, never a silent default**: with
+  # `ssl: true` the caller must supply EITHER a `cacertfile`/`cacerts` OR an explicit
+  # `verify:` in `ssl_opts`. Given neither, `connect/2` fails closed with
+  # `:tls_verification_unspecified` rather than silently selecting `verify_none` —
+  # OTP would otherwise default to `verify_peer`, which cannot validate MySQL's
+  # self-signed auto-generated certificate, and the tempting "fix" is unauthenticated
+  # TLS chosen by nobody.
+  #
+  # ## Authentication (design Q6)
+  #
+  # `caching_sha2_password` is the preferred plugin, including its RSA-public-key
+  # full-auth path. `mysql_native_password` is honoured only when named in
+  # `auth_plugins`; using it logs a deprecation warning (removed in MySQL 9.x).
+  #
+  # The full-auth secret handling is fail-closed: on a full-auth request over TLS the
+  # protocol permits the secure-channel fast path (the password crosses the already
+  # encrypted channel). Over a plaintext channel the password is **never** sent in
+  # the clear — it is XORed with the auth nonce and RSA-OAEP encrypted with the
+  # server's public key; if that key cannot be obtained, `connect/2` fails closed
+  # with `:insecure_auth_refused`, and a server-supplied key that does not decode
+  # fails closed with `:bad_public_key` (never a raise).
+  #
+  # ## Rule 1
+  #
+  # The connection password appears in no returned term, error, or log line emitted
+  # by this module.
+  @moduledoc false
 
   import Bitwise
   require Logger

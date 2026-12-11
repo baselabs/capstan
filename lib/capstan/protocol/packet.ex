@@ -1,25 +1,24 @@
 defmodule Capstan.Protocol.Packet do
-  @moduledoc """
-  MySQL client/server protocol framing.
-
-  Every MySQL wire packet is a 4-byte header — `<<length::24-little, sequence_id::8>>` —
-  followed by exactly `length` payload bytes.
-
-  ## Split packets (>= 16 MiB)
-
-  A logical payload of `0xFFFFFF` bytes or more does not fit the 24-bit length field, so
-  the peer splits it: each `0xFFFFFF`-byte packet means *more follows*, and the sequence
-  terminates with the first packet shorter than `0xFFFFFF` — which is **zero-length** when
-  the logical payload is an exact multiple of `0xFFFFFF`.
-
-  Reading a continuation packet as a fresh header does not fail loudly: the reader
-  desynchronises mid-payload and every subsequent frame is garbage. `read_packet/2`
-  therefore reassembles the whole logical payload before returning, and **raises** on a
-  short or truncated read rather than returning a partial payload.
-
-  Errors raised here never include payload bytes — only lengths, frame indices and the
-  transport reason.
-  """
+  # MySQL client/server protocol framing.
+  #
+  # Every MySQL wire packet is a 4-byte header — `<<length::24-little, sequence_id::8>>` —
+  # followed by exactly `length` payload bytes.
+  #
+  # ## Split packets (>= 16 MiB)
+  #
+  # A logical payload of `0xFFFFFF` bytes or more does not fit the 24-bit length field, so
+  # the peer splits it: each `0xFFFFFF`-byte packet means *more follows*, and the sequence
+  # terminates with the first packet shorter than `0xFFFFFF` — which is **zero-length** when
+  # the logical payload is an exact multiple of `0xFFFFFF`.
+  #
+  # Reading a continuation packet as a fresh header does not fail loudly: the reader
+  # desynchronises mid-payload and every subsequent frame is garbage. `read_packet/2`
+  # therefore reassembles the whole logical payload before returning, and **raises** on a
+  # short or truncated read rather than returning a partial payload.
+  #
+  # Errors raised here never include payload bytes — only lengths, frame indices and the
+  # transport reason.
+  @moduledoc false
 
   @max_payload 0xFFFFFF
   @default_timeout 20_000

@@ -1,18 +1,13 @@
 defmodule Capstan.Error do
   @moduledoc """
-  A typed, **value-free** error — the boundary normaliser that scrubs a raw driver /
-  socket error, exception, or reason tuple to a stable atom `reason` (Rule 1, design
-  § Rule 1 / F11).
+  A value-free error: the form a raised exception or raw failure takes inside a halt
+  reason such as `{:event_processing_crashed, %Capstan.Error{}}`.
 
-  No row value, column value, or connection password ever reaches a field here. A raw
-  reason that could embed a value — a `%SomeError{message: "... 'secret' ..."}`, a
-  connection keyword carrying `password:`, a nested tuple — is reduced to its structural
-  shape: the exception's MODULE name (never its message) on `:shape`, or a stable atom on
-  `:reason`. `message/1` and the derived `Inspect` render ONLY the structural fields, so
-  even a field a careless caller loaded with a value is never surfaced by the default
-  string / inspect forms.
+  `reason` is a stable atom. `shape` names the exception module when one was raised, and
+  never carries its message, because a message can contain row values or credentials.
+  `message/1` and `inspect/1` render only these two fields.
 
-  Mirrors `replicant/lib/replicant/error.ex` — refuse to leak DB payloads at the boundary.
+  The "Halts" guide lists every reason with its cause and next action.
   """
 
   @typedoc "A stable, value-free error reason atom."
@@ -56,17 +51,17 @@ defmodule Capstan.Error do
   defexception [:reason, :shape]
 
   @doc """
-  Normalise any raw reason / exception / tuple into a value-free `Capstan.Error`.
+  Normalizes any raw reason, exception or tuple into a value-free `Capstan.Error`.
 
     * a `Capstan.Error` passes through unchanged;
     * a value-free atom stays as the `:reason` (capstan's reasons are atoms by
       construction);
-    * an exception keeps ONLY `inspect(module)` on `:shape` — its message, which may
-      embed a row value or a password, is **discarded**;
+    * an exception keeps ONLY `inspect(module)` on `:shape`; its message, which may
+      embed a row value or a password, is discarded;
     * a `{tag, payload}` tuple keeps only the atom `tag` as the reason and **discards**
       the payload (which may carry a value or the connection keyword);
-    * anything else — a bare string, a map, a list — is `:unknown` with no retained
-      payload (a value must never survive as a captured term).
+    * anything else (a bare string, a map, a list) is `:unknown` with no retained
+      payload, so no value survives as a captured term.
   """
   @spec from(term()) :: t()
   def from(%__MODULE__{} = error), do: error

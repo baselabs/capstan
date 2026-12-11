@@ -1,30 +1,29 @@
 defmodule Capstan.Protocol.Command do
-  @moduledoc """
-  MySQL replication commands and text-resultset decoding.
-
-  Builds the request payloads capstan sends over an authenticated
-  `Capstan.Protocol.Packet` socket — `COM_QUERY`, `COM_REGISTER_SLAVE`, and the
-  resume-carrying `COM_BINLOG_DUMP_GTID` — and decodes the text resultset a
-  `COM_QUERY` returns. Framing, the >16 MiB split, and length-encoded primitives all
-  live in `Capstan.Protocol.Packet`; GTID-set algebra lives in `Capstan.Gtid`.
-
-  ## The resume encoding (F2 — silent-loss class)
-
-  `COM_BINLOG_DUMP_GTID` carries the checkpoint the client has already applied, and
-  the server resumes streaming from the first transaction *not* in it. The wire
-  interval end is **EXCLUSIVE** while `Capstan.Gtid` is **INCLUSIVE**: a checkpoint of
-  `uuid:1-11` (GTIDs 1..11 applied) encodes as `start = 1, end = 12`. The `high + 1`
-  conversion lives here, in `com_binlog_dump_gtid/2`, and nowhere else. An off-by-one
-  skips or replays exactly one transaction per interval on every restart — silently,
-  with no server error — so it is pinned by round-trip byte tests and a live tripwire.
-
-  ## NULL in a text resultset
-
-  A NULL column value is the single byte `0xFB`, which is *not* a length. `Packet`'s
-  `lenenc_int/1` has no `0xFB` clause by design, so the row decoder must detect NULL
-  and yield `nil` before delegating to `lenenc_str/1` — otherwise a NULL column would
-  raise `FunctionClauseError`.
-  """
+  # MySQL replication commands and text-resultset decoding.
+  #
+  # Builds the request payloads capstan sends over an authenticated
+  # `Capstan.Protocol.Packet` socket — `COM_QUERY`, `COM_REGISTER_SLAVE`, and the
+  # resume-carrying `COM_BINLOG_DUMP_GTID` — and decodes the text resultset a
+  # `COM_QUERY` returns. Framing, the >16 MiB split, and length-encoded primitives all
+  # live in `Capstan.Protocol.Packet`; GTID-set algebra lives in `Capstan.Gtid`.
+  #
+  # ## The resume encoding (F2 — silent-loss class)
+  #
+  # `COM_BINLOG_DUMP_GTID` carries the checkpoint the client has already applied, and
+  # the server resumes streaming from the first transaction *not* in it. The wire
+  # interval end is **EXCLUSIVE** while `Capstan.Gtid` is **INCLUSIVE**: a checkpoint of
+  # `uuid:1-11` (GTIDs 1..11 applied) encodes as `start = 1, end = 12`. The `high + 1`
+  # conversion lives here, in `com_binlog_dump_gtid/2`, and nowhere else. An off-by-one
+  # skips or replays exactly one transaction per interval on every restart — silently,
+  # with no server error — so it is pinned by round-trip byte tests and a live tripwire.
+  #
+  # ## NULL in a text resultset
+  #
+  # A NULL column value is the single byte `0xFB`, which is *not* a length. `Packet`'s
+  # `lenenc_int/1` has no `0xFB` clause by design, so the row decoder must detect NULL
+  # and yield `nil` before delegating to `lenenc_str/1` — otherwise a NULL column would
+  # raise `FunctionClauseError`.
+  @moduledoc false
 
   alias Capstan.Gtid
   alias Capstan.Protocol.Packet
