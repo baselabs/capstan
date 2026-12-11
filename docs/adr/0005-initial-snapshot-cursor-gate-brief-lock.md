@@ -146,7 +146,7 @@ fail-closed).
 - The backfill costs a brief per-chunk table lock. With `replica_preserve_commit_order=ON` a
   commit-head-blocked write stalls the whole parallel applier for the (sub-ms, bounded) hold, so a
   large table incurs some replication lag during backfill; a larger `chunk_size` (fewer locks)
-  mitigates it. Negligible for a shadow pilot; the DBA should know.
+  mitigates it. Small on a read-only replica; the DBA should know.
 - New operational requirement: the query account needs `LOCK TABLES` on the snapshot tables. Recorded
   in the preflight/DBA handout.
 - New public contract: `c:Capstan.Sink.handle_snapshot/2` (optional; required only in snapshot mode)
