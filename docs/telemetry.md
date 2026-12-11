@@ -60,11 +60,12 @@ A transaction whose GTID is already in the processed set — the dedup
 
 ### `[:capstan, :schema_change, :received]`
 
-A self-committing DDL was delivered via `handle_schema_change/2`. The DDL
-statement text is never surfaced — only the target and a classification.
+A self-committing DDL was acknowledged by `handle_schema_change/2` and
+checkpointed. The metadata carries the names and kind documented in
+`Capstan.SchemaChange`. Statement text and literal values are redacted.
 
 - measurements: —
-- metadata: `schema`, `table`, `kind`
+- metadata: `schema`, `table`, `kind`, `objects`
 
 ### `[:capstan, :assembler, :halt]`
 

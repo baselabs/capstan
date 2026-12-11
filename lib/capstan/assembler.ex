@@ -80,7 +80,7 @@ defmodule Capstan.Assembler do
       watermark; the batch entry the tests drive.
   """
 
-  alias Capstan.Binlog.{Decoder, Event, Rows, TableMap, TableRegistry}
+  alias Capstan.Binlog.{Ddl, Decoder, Event, Rows, TableMap, TableRegistry}
   alias Capstan.{Change, Gtid, Position, SchemaChange, Transaction}
   alias Capstan.Xa
 
@@ -111,6 +111,7 @@ defmodule Capstan.Assembler do
           file: String.t() | nil,
           pos: non_neg_integer() | nil,
           registry: TableRegistry.t(),
+          server_version: binary() | nil,
           filter: filter(),
           txn: inflight() | nil,
           xa: xa_policy(),
@@ -127,6 +128,7 @@ defmodule Capstan.Assembler do
     :file,
     :pos,
     :registry,
+    :server_version,
     :filter,
     :txn,
     :xa,
@@ -290,8 +292,8 @@ defmodule Capstan.Assembler do
     {:cont, [], %{state | txn: txn}}
   end
 
-  defp apply_decoded(state, event, {:query, %{schema: schema, sql: sql}}) do
-    on_query(state, event, schema, sql)
+  defp apply_decoded(state, event, {:query, query}) do
+    on_query(state, event, query)
   end
 
   defp apply_decoded(state, _event, %TableMap{} = table_map) do
@@ -329,11 +331,18 @@ defmodule Capstan.Assembler do
   # A file boundary resets the table_id space: drop every binding so a stale id can
   # never resolve to the wrong table (design Q3). Neither event can occur mid-txn.
   defp apply_decoded(state, _event, {:rotate, next_name, _pos}) do
-    {:cont, [], %{state | registry: TableRegistry.invalidate(state.registry), file: next_name}}
+    {:cont, [],
+     %{
+       state
+       | registry: TableRegistry.invalidate(state.registry),
+         file: next_name,
+         server_version: nil
+     }}
   end
 
-  defp apply_decoded(state, _event, {:format_description, _binlog_v, _server_v}) do
-    {:cont, [], %{state | registry: TableRegistry.invalidate(state.registry)}}
+  defp apply_decoded(state, _event, {:format_description, _binlog_v, server_version}) do
+    {:cont, [],
+     %{state | registry: TableRegistry.invalidate(state.registry), server_version: server_version}}
   end
 
   # Structural markers carry nothing the fold acts on. ROWS_QUERY's SQL was already
@@ -362,22 +371,22 @@ defmodule Capstan.Assembler do
   # A QUERY outside any GTID scope is a desync: in GTID mode every transaction opens
   # with a GTID before its BEGIN/DDL, so this never occurs in a well-formed stream.
   # Fail closed rather than silently continue, naming BEGIN distinctly for diagnosis.
-  defp on_query(%{txn: nil}, _event, _schema, sql) do
+  defp on_query(%{txn: nil}, _event, %{sql: sql}) do
     if keyword?(sql, "BEGIN"),
       do: {:error, :begin_without_gtid},
       else: {:error, :query_without_gtid}
   end
 
-  defp on_query(%__MODULE__{xa: :track} = state, event, schema, sql) do
+  defp on_query(%__MODULE__{xa: :track} = state, event, %{sql: sql} = query) do
     case Xa.Id.parse_resolution(sql) do
       {:ok, {verb, digest}} -> on_xa_resolution(state, event, verb, digest)
-      :error -> on_query_default(state, event, schema, sql)
+      :error -> on_query_default(state, event, query)
     end
   end
 
-  defp on_query(state, event, schema, sql), do: on_query_default(state, event, schema, sql)
+  defp on_query(state, event, query), do: on_query_default(state, event, query)
 
-  defp on_query_default(state, event, schema, sql) do
+  defp on_query_default(state, event, %{sql: sql} = query) do
     cond do
       keyword?(sql, "BEGIN") -> {:cont, [], %{state | txn: %{state.txn | begun?: true}}}
       # An `XA START`/`XA END` opens/continues an XA transaction block — it is NOT a
@@ -392,7 +401,7 @@ defmodule Capstan.Assembler do
       # marker, not a terminator (mirrors fixture_capture's `_other -> state`).
       state.txn.begun? -> {:cont, [], state}
       # Neither BEGIN nor COMMIT, with no open BEGIN => self-committing DDL (Q13).
-      true -> commit_ddl(state, event, schema, sql)
+      true -> commit_ddl(state, event, query)
     end
   end
 
@@ -523,11 +532,9 @@ defmodule Capstan.Assembler do
     {:cont, [transaction], %{state | gtid_set: new_set, pos: event.log_pos, txn: nil}}
   end
 
-  defp commit_ddl(%{txn: txn} = state, event, default_schema, sql) do
+  defp commit_ddl(%{txn: txn} = state, event, query) do
     {new_set, _position} = advance(state, txn, event)
-    {kind, schema, table} = classify_ddl(default_schema, sql)
-
-    schema_change = %SchemaChange{schema: schema, table: table, kind: kind, gtid: txn.gtid}
+    schema_change = Ddl.classify(query, state.server_version, txn.gtid)
 
     {:cont, [schema_change], %{state | gtid_set: new_set, pos: event.log_pos, txn: nil}}
   end
@@ -621,92 +628,4 @@ defmodule Capstan.Assembler do
 
   defp allowed?(:all, _schema, _table), do: true
   defp allowed?(allowlist, schema, table), do: MapSet.member?(allowlist, {schema, table})
-
-  ## ---------------------------------------------------------------------------
-  ## DDL classification — schema/table/kind ONLY (Rule 1: never the SQL text)
-  ## ---------------------------------------------------------------------------
-
-  # The raw SQL is inspected here to classify and is then dropped; only the
-  # structured facts flow into `%SchemaChange{}`. Unrecognised DDL is `:other` with no
-  # table — a safe default that guesses nothing and leaks nothing.
-  #
-  # This is a best-effort *metadata* extractor, not a SQL parser: it tokenises on
-  # whitespace, so a quoted identifier containing whitespace (`` `my table` ``) is
-  # truncated to a wrong `table` label. That is a diagnostic-label imperfection ONLY —
-  # never a row value, never a Rule-1 leak, and with no effect on the data path or the
-  # watermark. A quote-aware tokeniser is deferred until a real fixture demands it.
-  @spec classify_ddl(String.t(), String.t()) :: {atom(), String.t() | nil, String.t() | nil}
-  defp classify_ddl(default_schema, sql) do
-    tokens = sql |> String.trim() |> String.split(~r/\s+/, trim: true)
-
-    case Enum.map(Enum.take(tokens, 3), &String.upcase/1) do
-      ["CREATE", "TABLE" | _] ->
-        object(default_schema, :create_table, create_if_not_exists(Enum.drop(tokens, 2)))
-
-      ["CREATE", "TEMPORARY", "TABLE"] ->
-        object(default_schema, :create_table, create_if_not_exists(Enum.drop(tokens, 3)))
-
-      ["ALTER", "TABLE" | _] ->
-        object(default_schema, :alter_table, Enum.drop(tokens, 2))
-
-      ["DROP", "TABLE" | _] ->
-        object(default_schema, :drop_table, drop_if_exists(Enum.drop(tokens, 2)))
-
-      ["DROP", "TEMPORARY", "TABLE"] ->
-        object(default_schema, :drop_table, drop_if_exists(Enum.drop(tokens, 3)))
-
-      ["TRUNCATE", "TABLE" | _] ->
-        object(default_schema, :truncate, Enum.drop(tokens, 2))
-
-      ["TRUNCATE" | _] ->
-        object(default_schema, :truncate, Enum.drop(tokens, 1))
-
-      _ ->
-        {:other, nil, nil}
-    end
-  end
-
-  defp object(default_schema, kind, [name | _]) do
-    {schema, table} = split_qualified(name, default_schema)
-    {kind, schema, table}
-  end
-
-  defp object(default_schema, kind, []), do: {kind, default_schema, nil}
-
-  defp drop_if_exists([first, second | rest]) do
-    if String.upcase(first) == "IF" and String.upcase(second) == "EXISTS",
-      do: rest,
-      else: [first, second | rest]
-  end
-
-  defp drop_if_exists(tokens), do: tokens
-
-  # `CREATE TABLE` takes `IF NOT EXISTS` (three tokens), the mirror of `drop_if_exists`.
-  # Without stripping it the object name would be read as `"IF"` — a silently-wrong
-  # table on a very common statement.
-  defp create_if_not_exists([first, second, third | rest]) do
-    if Enum.map([first, second, third], &String.upcase/1) == ["IF", "NOT", "EXISTS"],
-      do: rest,
-      else: [first, second, third | rest]
-  end
-
-  defp create_if_not_exists(tokens), do: tokens
-
-  # Split an optional `schema.table` qualifier and strip identifier quoting and any
-  # glued punctuation (`(`, trailing `,`/`;`). A bare name uses the connection schema.
-  defp split_qualified(token, default_schema) do
-    cleaned =
-      token
-      |> String.split("(", parts: 2)
-      |> hd()
-      |> String.trim_trailing(";")
-      |> String.trim_trailing(",")
-
-    case String.split(cleaned, ".", parts: 2) do
-      [table] -> {default_schema, unquote_ident(table)}
-      [schema, table] -> {unquote_ident(schema), unquote_ident(table)}
-    end
-  end
-
-  defp unquote_ident(identifier), do: identifier |> String.trim("`") |> String.trim("\"")
 end

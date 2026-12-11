@@ -93,6 +93,17 @@ defmodule Capstan.Binlog.DecoderTest do
       assert {:ok, {:query, %{schema: "probe_db", sql: "COMMIT"}}} =
                decode_fixture("myisam", "09-query.bin")
     end
+
+    test "QUERY uses the captured source session's SQL mode for identifier quoting" do
+      assert {:ok, {:query, %{sql_mode: rename_mode}}} =
+               decode_fixture("ddl_targets", "03-query.bin")
+
+      assert {:ok, {:query, %{sql_mode: ansi_mode}}} =
+               decode_fixture("ddl_targets", "05-query.bin")
+
+      assert Bitwise.band(rename_mode, 4) == 0
+      assert Bitwise.band(ansi_mode, 4) == 4
+    end
   end
 
   describe "TABLE_MAP (19) — this module owns the ENTIRE body (F12)" do

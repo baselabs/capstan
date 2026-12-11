@@ -72,9 +72,11 @@ defmodule Capstan.Sink do
   @doc """
   Deliver one DDL schema change and the processed position that includes it.
 
-  The `Capstan.SchemaChange` carries only structured `schema`/`table`/`kind` — the raw
-  DDL statement text is redacted before it reaches the sink (Rule 1).
-  Returns `:ok`, or a value-free `{:error, term()}` to halt fail-closed.
+  Use `Capstan.SchemaChange.objects` and `row_effects` to decide whether this
+  change requires reconciliation. A sink that mirrors tables can return a
+  value-free `{:error, reason}` for an unknown impact or an effect it cannot
+  apply. That stops delivery before Capstan checkpoints the DDL. Return `:ok`
+  once the sink has applied or accepted the change.
   """
   @callback handle_schema_change(Capstan.SchemaChange.t(), Capstan.Position.t()) ::
               :ok | {:error, term()}

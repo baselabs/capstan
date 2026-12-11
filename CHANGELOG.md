@@ -13,6 +13,14 @@ All notable changes to capstan are documented here. The format follows
   ordering, including `YEAR` and excluding `BIT`.
 - Deliver zero `DATE` as `:zero_date` and zero `DATETIME` and `TIMESTAMP` as
   `:zero_datetime`. Decode embedded SQL values in JSON through MySQL's JSON representation.
+- Schema changes carry qualified `objects` and possible `row_effects`, including
+  multi-table drops, rename swaps, partition exchanges, engine changes, and tablespace
+  transfers. Schema-change telemetry carries the full object list. The initial
+  snapshot halts for DDL that touches any unfinished table or has unknown object scope.
+- **Breaking for sinks matching DDL kinds:** unclassified statements now use
+  `:unknown`. `:other` is reserved for recognized account and role DDL. Renames,
+  database create/drop, index create/drop, and view drops have dedicated kinds.
+  Existing `schema` and `table` fields identify the primary object.
 - Update the `yaml_elixir` development dependency (pulled in by `mix_audit`) to 2.13.0 in the library and the reference example, for EEF-CVE-2026-140436.
 - Publish Hex releases through the shared Hex action: CI qualifies the package and docs archives declared in `.github/hex-packages.json`, and the dispatch-only publish workflow uploads those exact archives with GitHub workload identity, then reads them back; no stored Hex key is used.
 - Run every CI step under bash with `pipefail`, including the reference example job that sets its own working directory, so a failure behind a pipe fails its step; the MySQL init script passes the root password through `MYSQL_PWD`, not its arguments.

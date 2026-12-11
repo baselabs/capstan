@@ -164,13 +164,22 @@ defmodule Capstan.Binlog.Decoder do
           | {:delete_rows, non_neg_integer(), binary(), binary()}
           | {:update_rows, non_neg_integer(), binary(), binary(), binary()}
 
+  @typedoc "QUERY text and the source session context needed to lex it."
+  @type query :: %{
+          schema: binary(),
+          sql: binary(),
+          sql_mode: non_neg_integer() | nil,
+          client_collation: non_neg_integer() | nil,
+          error_code: non_neg_integer()
+        }
+
   @typedoc "A successfully decoded event body."
   @type decoded ::
           {:rotate, String.t(), non_neg_integer()}
           | {:format_description, non_neg_integer(), String.t()}
           | :previous_gtids
           | {:gtid, gtid()}
-          | {:query, %{schema: String.t(), sql: String.t()}}
+          | {:query, query()}
           | TableMap.t()
           | rows()
           | {:xid, non_neg_integer()}
@@ -199,7 +208,7 @@ defmodule Capstan.Binlog.Decoder do
   defp do_decode(@format_description, body), do: {:ok, decode_format_description(body)}
   defp do_decode(@previous_gtids, _body), do: {:ok, :previous_gtids}
   defp do_decode(@gtid, body), do: {:ok, decode_gtid(body)}
-  defp do_decode(@query, body), do: {:ok, decode_query(body)}
+  defp do_decode(@query, body), do: decode_query(body)
   defp do_decode(@table_map, body), do: {:ok, decode_table_map(body)}
   defp do_decode(@write_rows, body), do: {:ok, decode_rows(:write_rows, body)}
   defp do_decode(@update_rows, body), do: {:ok, decode_rows(:update_rows, body)}
@@ -262,15 +271,48 @@ defmodule Capstan.Binlog.Decoder do
   end
 
   defp decode_query(
-         <<_thread_id::32-little, _exec_time::32-little, schema_len::8, _error_code::16-little,
-           status_vars_len::16-little, rest::binary>>
+         <<_thread_id::32-little, _exec_time::32-little, schema_len::8, error_code::16-little,
+           status_vars_len::16-little, status_vars::binary-size(status_vars_len),
+           schema::binary-size(schema_len), 0, sql::binary>>
        ) do
-    <<_status_vars::binary-size(^status_vars_len), schema::binary-size(^schema_len), 0,
-      sql::binary>> =
-      rest
+    {mode, collation} = query_status(status_vars)
 
-    {:query, %{schema: schema, sql: sql}}
+    {:ok,
+     {:query,
+      %{
+        schema: schema,
+        sql: sql,
+        sql_mode: mode,
+        client_collation: collation,
+        error_code: error_code
+      }}}
   end
+
+  defp decode_query(_body), do: {:error, :malformed_query_event}
+
+  # MySQL writes Q_FLAGS2_CODE (0), if present, before Q_SQL_MODE_CODE (1).
+  # Status variables are typed fields, so looking for a byte of value 1 anywhere
+  # in the block could read part of a different status variable as a mode.
+  defp query_status(<<0, _flags::32-little, rest::binary>>), do: query_mode(rest)
+  defp query_status(status), do: query_mode(status)
+
+  defp query_mode(<<1, mode::64-little, rest::binary>>), do: {mode, query_collation(rest)}
+  defp query_mode(status), do: {nil, query_collation(status)}
+
+  # Q_CATALOG_NZ_CODE (6) and Q_AUTO_INCREMENT (3) precede Q_CHARSET_CODE (4).
+  # Later status variables do not affect SQL tokenization.
+  defp query_collation(<<6, size, _catalog::binary-size(size), rest::binary>>),
+    do: query_collation(rest)
+
+  defp query_collation(<<3, _increment::16-little, _offset::16-little, rest::binary>>),
+    do: query_collation(rest)
+
+  defp query_collation(
+         <<4, client::16-little, _connection::16-little, _server::16-little, _::binary>>
+       ),
+       do: client
+
+  defp query_collation(_), do: nil
 
   defp decode_xid(<<xid::64-little>>), do: {:xid, xid}
 

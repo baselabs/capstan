@@ -736,11 +736,11 @@ defmodule Capstan.AssemblerServer do
     )
   end
 
-  defp emit_schema_change(%SchemaChange{schema: schema, table: table, kind: kind}) do
+  defp emit_schema_change(%SchemaChange{} = change) do
     Telemetry.event(
       [:capstan, :schema_change, :received],
       %{},
-      %{schema: schema, table: table, kind: kind}
+      Map.take(change, [:schema, :table, :kind, :objects])
     )
   end
 

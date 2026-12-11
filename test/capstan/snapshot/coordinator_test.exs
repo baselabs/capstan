@@ -534,12 +534,52 @@ defmodule Capstan.Snapshot.CoordinatorTest do
   ## ===========================================================================
 
   describe "handle_schema_change/2" do
+    for {description, kind, objects} <- [
+          {"DROP TABLE other, t", :drop_table, [{"s", "other"}, {"s", "t"}]},
+          {"RENAME TABLE other TO old, t TO other, old TO t", :rename_table,
+           [{"s", "other"}, {"s", "old"}, {"s", "t"}, {"s", "other"}, {"s", "old"}, {"s", "t"}]},
+          {"DROP DATABASE s", :drop_database, :unknown},
+          {"unclassified DDL", :unknown, :unknown},
+          {"case-variant table", :drop_table, [{"S", "T"}]},
+          {"ambiguous identifier casing", :drop_table, [{"s", "Ṫ"}]}
+        ] do
+      test "#{description} halts before forwarding drift to the sink" do
+        attach_telemetry([[:capstan, :snapshot, :halt]])
+        coord = gate_coordinator(10)
+        ref = Process.monitor(coord)
+        objects = unquote(Macro.escape(objects))
+        {schema, table} = if is_list(objects), do: hd(objects), else: {nil, nil}
+
+        sc = %SchemaChange{
+          schema: schema,
+          table: table,
+          kind: unquote(kind),
+          gtid: "#{@uuid}:200",
+          objects: objects
+        }
+
+        assert Coordinator.handle_schema_change(sc, pos()) == {:error, :snapshot_schema_drifted}
+        refute_received {:handle_schema_change, _, _}
+        assert_receive {:capstan_halt, :snapshot_schema_drifted}
+
+        assert_receive {:DOWN, ^ref, :process, ^coord,
+                        {:shutdown, {:halt, :snapshot_schema_drifted}}}
+      end
+    end
+
     test "a DDL on a snapshot-ACTIVE table halts :snapshot_schema_drifted (loud + telemetry)" do
       attach_telemetry([[:capstan, :snapshot, :halt]])
       coord = gate_coordinator(10)
       ref = Process.monitor(coord)
 
-      sc = %SchemaChange{schema: "s", table: "t", kind: :alter_table, gtid: "#{@uuid}:200"}
+      sc = %SchemaChange{
+        schema: "s",
+        table: "t",
+        kind: :alter_table,
+        gtid: "#{@uuid}:200",
+        objects: [table()]
+      }
+
       assert Coordinator.handle_schema_change(sc, pos()) == {:error, :snapshot_schema_drifted}
 
       # Loud: the coordinator sends the SPECIFIC reason to the AssemblerServer (assembler=self()).
@@ -554,23 +594,40 @@ defmodule Capstan.Snapshot.CoordinatorTest do
 
     test "a DDL on a NON-snapshot table forwards to the real sink and does NOT halt" do
       coord = gate_coordinator(10)
-      sc = %SchemaChange{schema: "other", table: "x", kind: :create_table, gtid: "#{@uuid}:201"}
+
+      sc = %SchemaChange{
+        schema: "other",
+        table: "x",
+        kind: :create_table,
+        gtid: "#{@uuid}:201",
+        objects: [{"other", "x"}]
+      }
 
       assert Coordinator.handle_schema_change(sc, pos()) == :ok
       assert_receive {:handle_schema_change, ^sc, _pos}
       assert Process.alive?(coord)
     end
 
-    test "a DDL on a DONE snapshot table forwards (not a drift — the stream is authoritative)" do
+    test "a DDL on a completed snapshot table and an unknown DDL both reach the sink" do
       coord =
         start_coordinator(store_backed(), snap_state(%{table() => int_table(5, true)}),
           readers: %{},
           table_order: []
         )
 
-      sc = %SchemaChange{schema: "s", table: "t", kind: :alter_table, gtid: "#{@uuid}:202"}
+      sc = %SchemaChange{
+        schema: "s",
+        table: "t",
+        kind: :alter_table,
+        gtid: "#{@uuid}:202",
+        objects: [table()]
+      }
+
+      unknown = %SchemaChange{kind: :unknown, gtid: "#{@uuid}:203"}
       assert Coordinator.handle_schema_change(sc, pos()) == :ok
       assert_receive {:handle_schema_change, ^sc, _pos}
+      assert Coordinator.handle_schema_change(unknown, pos()) == :ok
+      assert_receive {:handle_schema_change, ^unknown, _pos}
       assert Process.alive?(coord)
     end
 
@@ -582,7 +639,13 @@ defmodule Capstan.Snapshot.CoordinatorTest do
         on_schema_change: fn _sc, _pos -> {:error, :boom} end
       )
 
-      sc = %SchemaChange{schema: "other", table: "x", kind: :create_table, gtid: "#{@uuid}:203"}
+      sc = %SchemaChange{
+        schema: "other",
+        table: "x",
+        kind: :create_table,
+        gtid: "#{@uuid}:203",
+        objects: [{"other", "x"}]
+      }
 
       assert Coordinator.handle_schema_change(sc, pos()) == {:error, :boom}
     end

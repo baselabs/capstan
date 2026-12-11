@@ -2,9 +2,10 @@
 
 Real, captured binlog event bytes — never self-signed/synthetic. Every file under
 `test/fixtures/binlog/<scenario>/` is the *verbatim* wire bytes of one binlog event
-(19-byte header + body + 4-byte CRC32 trailer), captured from the live
-`mysql-cdc-probe` substrate (`127.0.0.1:$MYSQL_PORT_80`, default 11619) by `test/support/fixture_capture.ex`.
-Tasks 8–11 decode against these bytes.
+(19-byte header + body + 4-byte CRC32 trailer). The capture tool
+`test/support/fixture_capture.ex` reads the live `mysql-cdc-probe` substrate
+(`127.0.0.1:$MYSQL_PORT_80`, default 11619). The `ddl_targets` fixtures come from a
+closed binary log on a disposable MySQL server.
 
 ## Regenerating
 
@@ -35,6 +36,25 @@ the container is recreated — decode tests must parse it from the bytes, never
 hard-code it.
 
 ## Scenarios and their generating SQL
+
+### `ddl_targets` (rename swap and ANSI_QUOTES)
+
+The five files contain the format description followed by two GTID/QUERY pairs
+from MySQL 8.0. Use a disposable server with row binlogging and GTIDs enabled.
+Rotate the binary log after setup and after the last ALTER. From the closed log,
+copy the format description and both pairs verbatim and verify each event's CRC32.
+
+```sql
+USE probe_db;
+CREATE TABLE widgets (id INT PRIMARY KEY);
+CREATE TABLE widgets_new (id INT PRIMARY KEY);
+FLUSH BINARY LOGS;
+RENAME TABLE widgets TO widgets_old, widgets_new TO widgets;
+SET SESSION sql_mode = 'ANSI_QUOTES';
+ALTER TABLE "widgets" ADD COLUMN note VARCHAR(64) DEFAULT 'ddl-fixture-value',
+  RENAME TO "target space";
+FLUSH BINARY LOGS;
+```
 
 ### (a) `simple_dml` — 3-column InnoDB table, one INSERT/UPDATE/DELETE (3 own transactions)
 

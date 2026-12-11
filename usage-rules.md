@@ -158,9 +158,11 @@ Three load-bearing rules — each guards a silent-loss class the type signature 
 3. **The checkpoint is a PROCESSED watermark, not a delivery log.** It records every committed
    GTID processed — delivered *and* filtered. It does not mean "delivered".
 
-`handle_schema_change/2` receives only structured `schema`/`table`/`kind` — the raw DDL statement
-text is redacted before it reaches the sink (Rule 1). Return `{:error, term()}` from either
-delivery callback to halt the pipeline fail-closed **without** advancing the checkpoint.
+Read `objects` and `row_effects` from each `Capstan.SchemaChange` before acknowledging it.
+For a table mirror, check every listed object and reconcile effects that can change rows
+without row events. Treat `:unknown` as unresolved impact. Return a value-free
+`{:error, reason}` if you cannot establish or handle the impact. Capstan halts before
+checkpointing the DDL. See `Capstan.SchemaChange` for the field contract.
 
 ### Batching
 

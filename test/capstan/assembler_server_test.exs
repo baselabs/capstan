@@ -470,11 +470,64 @@ defmodule Capstan.AssemblerServerTest do
       assert Gtid.member?(Gtid.parse(pos.gtid_set), {uuid, gno})
 
       assert_receive {:telemetry, [:capstan, :schema_change, :received], %{},
-                      %{schema: "probe_db", table: "widgets_ddl", kind: :alter_table}},
+                      %{
+                        schema: "probe_db",
+                        table: "widgets_ddl",
+                        kind: :alter_table,
+                        objects: [{"probe_db", "widgets_ddl"}]
+                      }},
                      2000
 
       assert {:ok, %Position{gtid_set: set}} = read_checkpoint(store)
       assert Gtid.member?(Gtid.parse(set), {uuid, gno})
+    end
+
+    test "captured DDL default stays out of schema changes, telemetry, logs and sink errors" do
+      sentinel = "ddl-fixture-value"
+      files = ["01-format_description.bin", "04-gtid.bin", "05-query.bin"]
+      ddl = raws("ddl_targets", files)
+      assert List.last(ddl) =~ sentinel
+      attach_telemetry([[:capstan, :schema_change, :received], [:capstan, :assembler, :halt]])
+
+      for ack <- [:ok, {:error, :ddl_refused}] do
+        {:ok, store} = @in_memory.start_link()
+        configure_sink(on_schema_change: fn _sc, _pos -> ack end)
+        server = start_server(store: store)
+        ref = Process.monitor(server)
+
+        log =
+          capture_log(fn ->
+            feed(server, ddl)
+
+            assert_receive {:handle_schema_change, %SchemaChange{} = change, _position}, 2000
+            refute inspect(change) =~ sentinel
+
+            case ack do
+              :ok ->
+                assert_receive {:telemetry, [:capstan, :schema_change, :received], %{}, meta},
+                               2000
+
+                assert meta.objects == [{"probe_db", "widgets"}, {"probe_db", "target space"}]
+                refute inspect(meta) =~ sentinel
+
+              {:error, _} ->
+                assert_receive {:DOWN, ^ref, :process, ^server,
+                                {:shutdown, {:halt, {:sink_error, :ddl_refused}}}},
+                               2000
+
+                assert_receive {:telemetry, [:capstan, :assembler, :halt], %{},
+                                %{reason: :sink_error} = meta}
+
+                refute inspect(meta) =~ sentinel
+                assert {:ok, nil} = read_checkpoint(store)
+            end
+          end)
+
+        refute log =~ sentinel
+        refute log =~ sentinel |> :binary.bin_to_list() |> Enum.join(", ")
+        if Process.alive?(server), do: safe_stop(server)
+        Process.demonitor(ref, [:flush])
+      end
     end
 
     test "a handle_schema_change/2 {:error, _} halts fail-closed without advancing" do

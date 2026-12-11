@@ -15,7 +15,7 @@ defmodule Capstan.ValueFree do
     2. **PASSWORD** — a connect-failure reason carrying the password, same normaliser and
        channels.
     3. **DDL LITERAL** (live) — a self-committing DDL whose SQL embeds a literal
-       (`DEFAULT '…'`). `Capstan.Assembler.classify_ddl` reduces it to schema/table/kind
+       (`DEFAULT '…'`). `Capstan.Binlog.Ddl` reduces it to names and effects
        and DROPS the SQL; `%Capstan.SchemaChange{}` has no statement-text field. The
        sentinel must appear in no delivered `%SchemaChange{}`, no log, no telemetry.
     4. **ROWS_QUERY** (live) — with `binlog_rows_query_log_events = ON` the server emits a
@@ -141,7 +141,7 @@ defmodule Capstan.ValueFree do
   @doc """
   DDL-LITERAL vector (live): a self-committing `ALTER TABLE … DEFAULT '<sentinel>'` is
   streamed through a real lib-owned pipeline; the literal is dropped by
-  `Capstan.Assembler.classify_ddl` and never reaches the delivered `%SchemaChange{}`, the
+  `Capstan.Binlog.Ddl` and never reaches the delivered `%SchemaChange{}`, the
   log, or a telemetry payload — across BOTH the delivered and the sink-error halt paths.
 
   Un-redacting (carrying the SQL onto `%SchemaChange{}`) makes this go RED through the

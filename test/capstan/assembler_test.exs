@@ -66,10 +66,13 @@ defmodule Capstan.AssemblerTest do
   # status_vars_len(=0), schema, NUL, sql. QUERY *wire decoding* is proven by the real
   # `alter_ddl`/`myisam` fixtures; this constructs one only to unit-cover the DDL-string
   # classifier over statement forms the captured fixtures do not include.
-  defp query_event(schema, sql) do
+  defp query_event(schema, sql, mode \\ nil) do
+    status = if is_nil(mode), do: "", else: <<1, mode::64-little>>
+
     body =
-      <<0::32-little, 0::32-little, byte_size(schema)::8, 0::16-little, 0::16-little>> <>
-        schema <> <<0>> <> sql
+      <<0::32-little, 0::32-little, byte_size(schema)::8, 0::16-little,
+        byte_size(status)::16-little>> <>
+        status <> schema <> <<0>> <> sql
 
     %Event{
       type: 2,
@@ -433,10 +436,7 @@ defmodule Capstan.AssemblerTest do
     end
   end
 
-  describe "self-committing DDL classification across statement forms (kind + table only)" do
-    # A real GTID opens the scope; a constructed QUERY(DDL) is the self-committing
-    # terminator. Only kind + table may surface (Rule 1); the table must be the object
-    # name, never an `IF`/`NOT`/`EXISTS` keyword.
+  describe "self-committing DDL classification by objects and row effects" do
     setup do
       {:ok, {:gtid, {uuid, gno}}} = Decoder.decode(event!("alter_ddl", "05-gtid.bin"))
       {:ok, %{gtid_ev: event!("alter_ddl", "05-gtid.bin"), gtid: "#{uuid}:#{gno}"}}
@@ -465,15 +465,149 @@ defmodule Capstan.AssemblerTest do
       end
     end
 
-    test "a non-DDL / unrecognised statement fails to a safe {:other, nil} — guesses nothing" do
-      assert {:ok, [%SchemaChange{kind: :other, schema: nil, table: nil}], _wm} =
+    test "unrecognised DDL carries an explicit unknown" do
+      assert {:ok, [%SchemaChange{kind: :unknown, schema: nil, table: nil} = sc], _wm} =
                Assembler.run(
                  [
                    event!("alter_ddl", "05-gtid.bin"),
-                   query_event("probe_db", "ANALYZE TABLE foo")
+                   query_event("probe_db", "ALTER INSTANCE RELOAD TLS")
                  ],
                  empty_start()
                )
+
+      assert sc.objects == :unknown
+    end
+
+    for {sql, kind, objects, effects} <- [
+          {"DROP TABLE IF EXISTS a, other.b RESTRICT;", :drop_table,
+           [{"probe_db", "a"}, {"other", "b"}], [:remove]},
+          {"RENAME TABLE t TO t_old, other.t_new TO t", :rename_table,
+           [{"probe_db", "t"}, {"probe_db", "t_old"}, {"other", "t_new"}, {"probe_db", "t"}],
+           [:move]},
+          {"ALTER TABLE a.t RENAME TO x", :rename_table, [{"a", "t"}, {"probe_db", "x"}],
+           [:move]},
+          {"ALTER TABLE t RENAME AS x", :rename_table, [{"probe_db", "t"}, {"probe_db", "x"}],
+           [:move]},
+          {"ALTER TABLE t RENAME x", :rename_table, [{"probe_db", "t"}, {"probe_db", "x"}],
+           [:move]},
+          {"ALTER TABLE t COMMENT 'ENGINE=BLACKHOLE' ENGINE=BLACKHOLE", :alter_table,
+           [{"probe_db", "t"}], [:remove]},
+          {"ALTER TABLE t ENGINE InnoDB", :alter_table, [{"probe_db", "t"}], [:replace]},
+          {"ALTER TABLE t ENGINE 'BLACKHOLE'", :alter_table, [{"probe_db", "t"}],
+           [:remove, :replace]},
+          {"ALTER TABLE t DROP PARTITION p0, p1", :alter_table, [{"probe_db", "t"}], [:remove]},
+          {"ALTER TABLE t LOCK=DEFAULT, DROP PARTITION p0, p1", :alter_table, [{"probe_db", "t"}],
+           [:remove]},
+          {"ALTER TABLE t TRUNCATE PARTITION ALL", :alter_table, [{"probe_db", "t"}], [:remove]},
+          {"ALTER TABLE t EXCHANGE PARTITION p0 WITH TABLE other.o WITHOUT VALIDATION",
+           :alter_table, [{"probe_db", "t"}, {"other", "o"}], [:move]},
+          {"ALTER TABLE t DISCARD TABLESPACE", :alter_table, [{"probe_db", "t"}], [:remove]},
+          {"ALTER TABLE t IMPORT PARTITION p0, p1 TABLESPACE", :alter_table, [{"probe_db", "t"}],
+           [:replace]},
+          {"ALTER TABLE t DISCARD PARTITION p0 TABLESPACE", :alter_table, [{"probe_db", "t"}],
+           [:remove]},
+          {"ALTER TABLE t IMPORT TABLESPACE", :alter_table, [{"probe_db", "t"}], [:replace]},
+          {"ALTER TABLE t ADD COLUMN c VARCHAR(45) DEFAULT 'sentinel, ENGINE=BLACKHOLE'",
+           :alter_table, [{"probe_db", "t"}], [:rewrite]},
+          {"ALTER TABLE t RENAME COLUMN x TO y, RENAME INDEX i TO j", :alter_table,
+           [{"probe_db", "t"}], [:rewrite]},
+          {"ALTER TABLE t DROP FOREIGN KEY f, ADD PRIMARY KEY (id), ENGINE=BLACKHOLE",
+           :alter_table, [{"probe_db", "t"}], [:remove]},
+          {"CREATE TABLE t LIKE ref.x", :create_table, [{"probe_db", "t"}, {"ref", "x"}], []},
+          {"CREATE INDEX idx ON t (a)", :create_index, [{"probe_db", "t"}], []},
+          {"DROP DATABASE IF EXISTS s", :drop_database, :unknown, [:remove]},
+          {"DROP SCHEMA s", :drop_database, :unknown, [:remove]},
+          {"CREATE SCHEMA IF NOT EXISTS s CHARACTER SET utf8mb4", :create_database, [], []},
+          {"CREATE USER 'sentinel'@'host'", :other, [], []},
+          {"/* RENAME TABLE nope TO nope2 */ # noise\n-- noise\n DROP TABLE `d.b` . `t a``b`, c",
+           :drop_table, [{"d.b", "t a`b"}, {"probe_db", "c"}], [:remove]},
+          {"/*!50700 DROP TABLE a, b */", :drop_table, [{"probe_db", "a"}, {"probe_db", "b"}],
+           [:remove]},
+          {"DROP TABLE a /*!99999 , never */", :drop_table, [{"probe_db", "a"}], [:remove]},
+          {"DROP TABLE a /*!50700 , b */", :drop_table, [{"probe_db", "a"}, {"probe_db", "b"}],
+           [:remove]},
+          {"ALTER TABLE t NEW_FORM other", :unknown, :unknown, :unknown},
+          {"DROP TABLE a, 'not_a_table'", :unknown, :unknown, :unknown},
+          {"DROP TABLE a; DROP TABLE b", :unknown, :unknown, :unknown},
+          {"DROP TABLE a /* unfinished", :unknown, :unknown, :unknown}
+        ] do
+      test "redacts and classifies #{sql}", %{gtid_ev: gtid_ev} do
+        fde = event!("alter_ddl", "02-format_description.bin")
+
+        assert {:ok, [%SchemaChange{} = sc], _wm} =
+                 Assembler.run(
+                   [fde, gtid_ev, query_event("probe_db", unquote(sql))],
+                   empty_start()
+                 )
+
+        assert sc.kind == unquote(kind)
+        assert sc.objects == unquote(Macro.escape(objects))
+        assert sc.row_effects == unquote(effects)
+
+        case unquote(Macro.escape(objects)) do
+          [primary | _] -> assert {sc.schema, sc.table} == primary
+          _ -> assert sc.table == nil
+        end
+
+        refute inspect(sc) =~ "sentinel"
+      end
+    end
+  end
+
+  describe "QUERY lexing context" do
+    test "only ANSI_QUOTES makes double quotes delimit identifiers" do
+      gtid_ev = event!("alter_ddl", "05-gtid.bin")
+      sql = ~S(DROP TABLE "t a""b")
+
+      assert {:ok, [%SchemaChange{kind: :unknown, objects: :unknown}], _} =
+               Assembler.run([gtid_ev, query_event("probe_db", sql, 0)], empty_start())
+
+      assert {:ok, [%SchemaChange{kind: :drop_table, objects: [{"probe_db", ~s(t a"b)}]}], _} =
+               Assembler.run([gtid_ev, query_event("probe_db", sql, 4)], empty_start())
+    end
+
+    test "versioned comments without a format description are unknown" do
+      gtid_ev = event!("alter_ddl", "05-gtid.bin")
+
+      assert {:ok, [%SchemaChange{kind: :unknown, objects: :unknown}], _} =
+               Assembler.run(
+                 [gtid_ev, query_event("probe_db", "DROP TABLE a /*!50700 , b */")],
+                 empty_start()
+               )
+    end
+
+    test "NO_BACKSLASH_ESCAPES changes where the redacted literal ends" do
+      gtid_ev = event!("alter_ddl", "05-gtid.bin")
+      sql = ~S(ALTER TABLE t COMMENT 'value\', ENGINE=BLACKHOLE)
+
+      assert {:ok, [%SchemaChange{kind: :unknown, objects: :unknown}], _} =
+               Assembler.run([gtid_ev, query_event("probe_db", sql, 0)], empty_start())
+
+      assert {:ok, [%SchemaChange{kind: :alter_table, row_effects: [:remove]}], _} =
+               Assembler.run([gtid_ev, query_event("probe_db", sql, 1_048_576)], empty_start())
+    end
+
+    test "captured swap and ANSI_QUOTES DDL keep all names in statement order" do
+      assert {:ok, [swap, ansi], _} = Assembler.run(all_events("ddl_targets"), empty_start())
+
+      assert %SchemaChange{
+               kind: :rename_table,
+               objects: [
+                 {"probe_db", "widgets"},
+                 {"probe_db", "widgets_old"},
+                 {"probe_db", "widgets_new"},
+                 {"probe_db", "widgets"}
+               ],
+               row_effects: [:move]
+             } = swap
+
+      assert %SchemaChange{
+               kind: :rename_table,
+               objects: [{"probe_db", "widgets"}, {"probe_db", "target space"}],
+               row_effects: [:rewrite, :move]
+             } = ansi
+
+      refute inspect(ansi) =~ "ddl-fixture-value"
     end
   end
 

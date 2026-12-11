@@ -180,8 +180,10 @@ defmodule Capstan.Snapshot.Coordinator do
   end
 
   @doc """
-  The AssemblerServer's `handle_schema_change/2` sink hook: a DDL on a snapshot-active table
-  halts `:snapshot_schema_drifted`; any other DDL forwards to the real sink.
+  The AssemblerServer's schema-change hook. A DDL that lists any unfinished snapshot
+  table halts with `:snapshot_schema_drifted`. A possible case alias also halts
+  because the source's identifier casing is unavailable. Unknown object scope halts
+  while any snapshot table is unfinished.
   """
   @impl Capstan.Sink
   @spec handle_schema_change(Capstan.SchemaChange.t(), Capstan.Position.t()) ::
@@ -264,9 +266,7 @@ defmodule Capstan.Snapshot.Coordinator do
   end
 
   def handle_call({:handle_schema_change, schema_change, position}, _from, state) do
-    key = {schema_change.schema, schema_change.table}
-
-    if snapshot_active?(state, key) do
+    if schema_drifted?(state.snapshot_state.tables, schema_change.objects) do
       # A DDL hit a table still being backfilled — the backfill is now inconsistent. Halt the
       # named drift reason (loud), replying `{:error, _}` so the caller's `GenServer.call`
       # returns rather than blocks.
@@ -281,6 +281,36 @@ defmodule Capstan.Snapshot.Coordinator do
     exception -> crash_halt_call(state, exception)
   catch
     _kind, _reason -> crash_halt_call(state, :unknown)
+  end
+
+  # Every unfinished backfill is in scope when the DDL has no complete table
+  # list, including tables waiting their turn behind the current reader.
+  defp schema_drifted?(tables, :unknown), do: Enum.any?(tables, fn {_, table} -> !table.done? end)
+  defp schema_drifted?(_tables, []), do: false
+
+  defp schema_drifted?(tables, objects) do
+    keys = Enum.map(objects, &snapshot_key/1)
+
+    Enum.any?(tables, fn {name, table} ->
+      !table.done? && possible_target?(snapshot_key(name), keys)
+    end)
+  end
+
+  defp possible_target?({schema, table}, keys) do
+    Enum.any?(keys, fn {other_schema, other_table} ->
+      possible_name?(schema, other_schema) and possible_name?(table, other_table)
+    end)
+  end
+
+  defp possible_name?(left, right), do: left == right or left == :unknown or right == :unknown
+
+  defp snapshot_key({schema, table}), do: {snapshot_name(schema), snapshot_name(table)}
+
+  # QUERY names preserve statement spelling. Without the source's casing
+  # setting, ASCII case variants can identify the same object. For non-ASCII
+  # names, Capstan cannot use the BEAM's folding rules to rule out a MySQL match.
+  defp snapshot_name(name) do
+    if Regex.match?(~r/[\x80-\xff]/, name), do: :unknown, else: String.downcase(name, :ascii)
   end
 
   # A watermark advance from the AssemblerServer: update the processed set, then try the
@@ -645,12 +675,6 @@ defmodule Capstan.Snapshot.Coordinator do
     |> Enum.with_index()
     |> Enum.filter(fn {type, _i} -> type in [:char, :varchar] end)
     |> Enum.map(fn {_type, i} -> i end)
-  end
-
-  # A table is snapshot-active — DDL on it is a drift — iff it is in the snapshot set AND its
-  # backfill is not yet done (once done, the stream is authoritative and a DDL forwards).
-  defp snapshot_active?(state, key) do
-    match?(%{done?: false}, Map.get(state.snapshot_state.tables, key))
   end
 
   ## ---------------------------------------------------------------------------

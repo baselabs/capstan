@@ -26,7 +26,7 @@ defmodule Capstan.Telemetry do
   # non-negative number, so a type-only gate would let it ride) with non-negative numeric
   # VALUES — and the refusals name the offending KEYS only, never the values (the gate's
   # own exception must not become the leak vector).
-  @allowed_meta_keys ~w(server_version server_uuid tls reason gtid schema table kind missing_gtids)a
+  @allowed_meta_keys ~w(server_version server_uuid tls reason gtid schema table kind objects missing_gtids)a
 
   # The structural measurement vocabulary: counts, ordinals, and monotonic durations only.
   @allowed_measurement_keys ~w(change_count sink_ms establish_ms table_count row_count chunk_seq)a

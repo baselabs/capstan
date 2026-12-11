@@ -129,7 +129,7 @@ defmodule Capstan.SupervisorTest do
     test "allowed_meta_keys/0 covers exactly the design's value-free metadata keys" do
       assert Enum.sort(Telemetry.allowed_meta_keys()) ==
                Enum.sort(
-                 ~w(server_version server_uuid tls reason gtid schema table kind missing_gtids)a
+                 ~w(server_version server_uuid tls reason gtid schema table kind objects missing_gtids)a
                )
     end
 
