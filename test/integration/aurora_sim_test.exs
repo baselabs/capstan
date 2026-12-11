@@ -336,7 +336,11 @@ defmodule Capstan.Integration.AuroraSimTest do
     assert %{status: :snapshotting, tables: tables} =
              DurableSnapshotStore.current(snap_table, :sim_snap)
 
-    assert %{pk_cursor: 5, done?: false} = Map.fetch!(tables, {schema, "snap"})
+    # The pause holds chunk 5 durable. After the resume, the next read may still reach
+    # the demoted writer over its open connection, so the halt can land a chunk or more
+    # later; what matters is that it lands mid-table.
+    assert %{pk_cursor: cursor, done?: false} = Map.fetch!(tables, {schema, "snap"})
+    assert cursor >= 5 and cursor < 200
 
     # Change a key ahead of the persisted cursor while the pipeline is down. The
     # restarted stream must process this GTID before the snapshot can deliver that row.
