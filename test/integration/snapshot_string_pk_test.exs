@@ -205,7 +205,7 @@ defmodule Capstan.Integration.SnapshotStringPkTest do
   end
 
   test "a CHAR(n) PK pages and gates in weight space too (the fixed-length corner)" do
-    # The claude-peer's untested corner: CHAR (fixed-length) under a NO PAD collation with
+    # An untested corner found in review: CHAR (fixed-length) under a NO PAD collation with
     # short values — chunk-side WEIGHT_STRING(char_col) must equal the stream-side
     # introducer weight, and the tiling must match the server's ORDER BY.
     ctx = string_ctx("utf8mb4_0900_ai_ci")

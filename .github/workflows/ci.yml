@@ -66,9 +66,9 @@ jobs:
           docker --version
 
       # Start MySQL now (non-blocking) so it initialises while BEAM/deps set up. The five Q5
-      # precondition variables + enforce-gtid-consistency match the BaseLabs cluster's capstan servers.
+      # precondition variables + enforce-gtid-consistency match the documented source settings.
       # capstan_sha2 (with LOCK TABLES) is seeded at init by the SAME scripts/mysql-init/ mount
-      # the cluster mounts — one definition of the replication user, so CI cannot drift from local.
+      # contributors mount — one definition of the replication user, so CI cannot drift from local.
       - name: Start MySQL ${{ matrix.mysql }} substrate
         env:
           MYSQL_ROOT_PASSWORD: ${{ env.ROOT_PW }}

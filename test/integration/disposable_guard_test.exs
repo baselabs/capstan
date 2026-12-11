@@ -5,7 +5,7 @@ defmodule Capstan.Integration.DisposableGuardTest do
   refused before any statement that changes server state: the case of a shared server that carries
   the marker schema and is reached through another port. The unset-port, shared-port and
   unmarked-server refusals raise inside `with_disposable_mysql/2` and are exercised by pointing
-  `CAPSTAN_DISPOSABLE_MYSQL_PORT` at such servers (docs/testing.md).
+  `CAPSTAN_DISPOSABLE_MYSQL_PORT` at such servers (CONTRIBUTING.md).
   """
   use ExUnit.Case, async: false
 

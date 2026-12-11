@@ -27,7 +27,7 @@ defmodule Capstan.Integration.SnapshotTest do
       choke-point observer hook) → the backfill completes, no stall.
 
   `:integration`-tagged (excluded by default; run with `mix test --only integration` against a
-  substrate, the BaseLabs cluster). Never restarts or reconfigures the shared container.
+  substrate). Never restarts or reconfigures the shared container.
   See the RED-drop procedures documented at each marquee — each named safety property has a
   provable RED (the brief-lock exact-`G` swap for tripwire 1; a forgetful snapshot store for
   tripwire 3).

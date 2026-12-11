@@ -749,7 +749,7 @@ defmodule Capstan.AssemblerServerTest do
   ## ===========================================================================
   ## Sink-owned batch mode — the span-review trio (C2/C3/O2)
   ##
-  ## Cross-vendor findings (codex round + the mined opus transcript), all CONFIRMED by
+  ## Independent review findings, all CONFIRMED by
   ## direct read: an empty/filtered txn stamps its pending batch entry with the STALE
   ## `last_output` (double delivery); a schema change bypasses the pending queue (its
   ## checkpoint can skip undelivered units); `startup_xids` unions monotonically across

@@ -16,7 +16,7 @@ defmodule Capstan.Integration.GapTest do
 
   `:disposable_mysql`-tagged, so a run that does not select the tag EXCLUDES them through ExUnit —
   a genuine skip in the summary, never a spurious pass. Run them with
-  `mix test --only disposable_mysql` and `CAPSTAN_DISPOSABLE_MYSQL_PORT` set (docs/testing.md).
+  `mix test --only disposable_mysql` and `CAPSTAN_DISPOSABLE_MYSQL_PORT` set (CONTRIBUTING.md).
   """
   use ExUnit.Case, async: false
 

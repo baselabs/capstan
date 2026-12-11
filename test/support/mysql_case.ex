@@ -294,7 +294,7 @@ defmodule Capstan.MysqlCase do
   ## ---------------------------------------------------------------------------
 
   # The schema that marks a server as deliberately disposable. The provisioning creates it
-  # (docs/testing.md); a server without it is never reset.
+  # (CONTRIBUTING.md); a server without it is never reset.
   @disposable_marker "capstan_disposable"
   # The one server-scoped lease a destructive marquee holds from before its reset until after its
   # pipeline stopped (MySQL named lock: two test runs never share the server at once).
@@ -317,7 +317,7 @@ defmodule Capstan.MysqlCase do
       _ ->
         raise "capstan mysql_case: CAPSTAN_DISPOSABLE_MYSQL_PORT is not set. The :disposable_mysql " <>
                 "marquees reset the server they run on, so they need a MySQL 8.0 of their own " <>
-                "(see docs/testing.md); they are excluded unless selected."
+                "(see CONTRIBUTING.md); they are excluded unless selected."
     end
   end
 
@@ -382,7 +382,7 @@ defmodule Capstan.MysqlCase do
 
     unless marked == "1" do
       raise "capstan mysql_case: the server on port #{port} has no `#{@disposable_marker}` schema, " <>
-              "so it is not marked disposable; refusing to reset it (docs/testing.md)"
+              "so it is not marked disposable; refusing to reset it (CONTRIBUTING.md)"
     end
 
     unless String.starts_with?(version, "8.0.") do

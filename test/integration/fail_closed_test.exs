@@ -252,7 +252,7 @@ defmodule Capstan.Integration.FailClosedDisposableTest do
 
   `@moduletag :disposable_mysql`, so ExUnit EXCLUDES these (a genuine skip in the summary, never a
   spurious pass) unless the run selects the tag. Run them with `mix test --only disposable_mysql`
-  and `CAPSTAN_DISPOSABLE_MYSQL_PORT` set (docs/testing.md); `with_disposable_mysql/2` raises
+  and `CAPSTAN_DISPOSABLE_MYSQL_PORT` set (CONTRIBUTING.md); `with_disposable_mysql/2` raises
   naming the variable when it is unset.
   """
   use ExUnit.Case, async: false
