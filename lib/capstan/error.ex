@@ -20,9 +20,6 @@ defmodule Capstan.Error do
           | :sink_missing_checkpoint
           | :sink_missing_handle_schema_change
           | :checkpoint_store_required
-          | :sink_owned_mode_unsupported
-          | :start_position_current_unsupported
-          | :start_position_override_unsupported
           # C2 initial-snapshot fail-closed halts (one distinct reason per silent-loss
           # condition; each a bare atom — `from/1`'s `| atom()` branch carries them value-free).
           | :sink_missing_handle_snapshot

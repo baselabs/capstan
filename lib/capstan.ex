@@ -120,9 +120,12 @@ defmodule Capstan do
   # `start_link/1` rather than a `KeyError` crash deep in `AssemblerServer` init. An
   # unrecognized block key (a typo) refuses `:unknown_option` — same posture as
   # `Config.validate/1`. Sink-owned mode has NO store (the sink is the checkpoint), so
-  # the check is skipped there — but a PRESENT mis-shaped one still refuses.
+  # the check is skipped there, but a PRESENT mis-shaped one still refuses. A snapshot
+  # always needs the store: its bootstrap seeds the start position there before the
+  # stream reads it, so a snapshot without one refuses `:checkpoint_store_required`.
   defp validate_checkpoint_store(opts) do
-    if Pipeline.lib_mode?(opts) or Keyword.has_key?(opts, :checkpoint_store) do
+    if Pipeline.lib_mode?(opts) or Keyword.has_key?(opts, :checkpoint_store) or
+         Keyword.has_key?(opts, :snapshot) do
       validate_checkpoint_store_shape(opts)
     else
       :ok

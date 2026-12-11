@@ -57,6 +57,21 @@ defmodule Capstan.SupervisorTest.SnapshotSink do
   def handle_snapshot(_changes, _meta), do: :ok
 end
 
+defmodule Capstan.SupervisorTest.SinkOwnedSnapshotSink do
+  @moduledoc false
+  # A sink-owned sink that also implements handle_snapshot/2: valid as a sink, but a snapshot
+  # still needs a checkpoint store for its bootstrap seed.
+  @behaviour Capstan.Sink
+  @impl true
+  def checkpoint, do: {:ok, nil}
+  @impl true
+  def handle_transaction(_txn), do: {:ok, %Capstan.Position{gtid_set: "", file: nil, pos: nil}}
+  @impl true
+  def handle_schema_change(_change, _position), do: :ok
+  @impl true
+  def handle_snapshot(_changes, _meta), do: :ok
+end
+
 defmodule Capstan.SupervisorTest.CompleteSnapStore do
   @moduledoc false
   # A SnapshotStore whose durable state is already `status: :complete`, so the bootstrap
@@ -346,6 +361,19 @@ defmodule Capstan.SupervisorTest do
 
       assert {:error, :checkpoint_store_required} =
                Capstan.start_link(lib_opts(checkpoint_store: "not-a-keyword"))
+    end
+
+    test "a snapshot without a checkpoint_store is refused cleanly, not a KeyError" do
+      opts =
+        [
+          sink: Capstan.SupervisorTest.SinkOwnedSnapshotSink,
+          tables: [{"probe_db", "orders"}],
+          snapshot: [store: [module: Capstan.SupervisorTest.CompleteSnapStore]]
+        ]
+        |> lib_opts()
+        |> Keyword.delete(:checkpoint_store)
+
+      assert {:error, :checkpoint_store_required} = Capstan.start_link(opts)
     end
 
     test "an explicit %Position{} override now RUNS (C1b) — no store child seeded past it" do

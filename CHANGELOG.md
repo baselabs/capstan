@@ -45,6 +45,14 @@ gives the code changes for each.
 - `FLOAT`, `DOUBLE`, `YEAR` and `BIT` columns decode to floats, integers and bitstrings. They halted
   `{:unsupported_column_type, detail}` before.
 
+### Fixed
+
+- A pipeline with `snapshot:` and no `checkpoint_store` now refuses `:checkpoint_store_required`
+  from `start_link/1` instead of crashing with a `KeyError`: the snapshot bootstrap seeds its start
+  position in the checkpoint store. `Capstan.Error`'s reason type no longer lists the retired
+  `:sink_owned_mode_unsupported`, `:start_position_current_unsupported` and
+  `:start_position_override_unsupported`.
+
 ### Security
 
 - The `yaml_elixir` development dependency, pulled in by `mix_audit`, is updated to 2.13.0 in the
