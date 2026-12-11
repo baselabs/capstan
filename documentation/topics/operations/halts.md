@@ -38,7 +38,7 @@ element (`:sink_error`), so your own term never reaches telemetry.
 | `:sink_missing_checkpoint` | No `checkpoint_store:` is configured and the sink does not export `checkpoint/0`. | Add a `checkpoint_store:` or implement `checkpoint/0`; see [Delivery and checkpoints](../delivery/delivery-and-checkpoints.md). |
 | `:sink_missing_handle_snapshot` | A `snapshot:` block is configured and the sink does not export `handle_snapshot/2`. | Implement it; see [Initial snapshot](../snapshots/initial-snapshot.md). |
 | `:sink_missing_handle_batch` | `batch: [mode: :sink_owned]` is configured and the sink does not export `handle_batch/2`. | Implement it, or use `mode: :lib_owned`. |
-| `:checkpoint_store_required` | `checkpoint_store:` is present but has no `module`, or is not a keyword list. | Pass `checkpoint_store: [module: MyStore, options: []]`. |
+| `:checkpoint_store_required` | `checkpoint_store:` is present but has no `module`, or is not a keyword list; or `snapshot:` is set without a `checkpoint_store:`. | Pass `checkpoint_store: [module: MyStore, options: []]`. |
 | `:snapshot_table_not_captured` | A snapshot table is outside the `tables:` capture list, or `snapshot: [tables: :all]` is used with a concrete capture list. | Capture every snapshot table, or list the snapshot tables explicitly. |
 | `{:start_position_current_read_failed, reason}` | `start_position: :current` could not connect or read `@@global.gtid_executed`. | Check the connection options and that the source is reachable. |
 | your store's or sink's `{:error, reason}` | The checkpoint store's `read/1` or the sink's `checkpoint/0` failed at start. | Fix the store or the database behind it. |
