@@ -12,6 +12,25 @@ defmodule Capstan.Change do
   `c:Capstan.Sink.handle_snapshot/2`). It is delivered through `handle_snapshot/2`, never
   `handle_transaction/1`.
 
+  ## Column values
+
+  The same stored value has the same Elixir representation in snapshot and stream records.
+
+    * SQL `NULL` is `nil`. Integer types and `YEAR` are integers. `FLOAT` and `DOUBLE` are
+      floats with the stored IEEE precision. `DECIMAL` is a `Decimal` with its stored scale.
+    * `BIT(n)` is an `n`-bit bitstring.
+    * `DATE`, `DATETIME`, `TIMESTAMP` and `TIME` use `Date`, `NaiveDateTime`, UTC
+      `DateTime` and `Time`, respectively. A zero date is `:zero_date`. A zero datetime or
+      timestamp is `:zero_datetime`. Partly zero dates and times outside `[00:00:00, 24:00:00)`
+      halt with a value-free `:unsupported_column_type` reason.
+    * Text, blob, `ENUM` and `SET` values are binaries in their original encoding. `SET` uses
+      MySQL's comma-separated representation. Fixed-width `BINARY(n)` includes NUL padding.
+      Spatial values are the raw SRID-prefixed WKB binary.
+    * `JSON` uses Jason's JSON terms, including its integer and float representations.
+      Embedded SQL values follow MySQL's JSON representation, with strings for temporal values
+      and labeled Base64 for opaque binary values. A JSON number that would lose digits in the
+      decimal-to-float round trip halts with `:unsupported_column_type`.
+
   Column VALUES are user data (Rule 1) — never logged or attached to telemetry.
   Column NAMES stay strings, never atoms (a wide or attacker-influenced schema
   must not exhaust the atom table).

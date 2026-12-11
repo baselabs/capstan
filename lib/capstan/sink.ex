@@ -89,6 +89,9 @@ defmodule Capstan.Sink do
   carries no GTID and no atomicity, which is why it is a distinct callback (routing it
   through `handle_transaction/1` would fabricate a GTID and break ADR-0001 / `member?/2`).
 
+  Each snapshot record uses the same column values as streamed records, as described in
+  `Capstan.Change`.
+
   The `Capstan.Snapshot.Meta` carries only value-free structural identity (schema/table, the
   chunk's exact GTID position string, chunk sequence, final-chunk flag).
 

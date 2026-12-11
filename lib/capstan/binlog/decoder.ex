@@ -28,12 +28,12 @@ defmodule Capstan.Binlog.TableMap do
       `BIGINT UNSIGNED` of `18446744073709551615` would decode as `-1`. Retained raw
       because interpreting the bitmap requires the numeric-column ordering the casting
       layer owns.
-    * `default_charset` — optional-metadata TLV type 2, retained raw.
+    * `default_charset` / `column_charset` — TLVs 2 and 3 for character and binary
+      columns. TLVs 10 and 11 carry the same layout for ENUM and SET columns.
     * `column_names` — optional-metadata TLV type 4, in column order (present under
       `binlog_row_metadata=FULL`).
     * `set_str_values` — optional-metadata TLV type 5: the allowed string values per
-      `SET` column, in order. C1 must be able to detect `SET` (both it and `ENUM` are
-      type `254`) to fail closed later, so these are unpacked here.
+      `SET` column, in order.
     * `enum_str_values` — optional-metadata TLV type 6: the allowed string values per
       `ENUM` column, in order.
 
@@ -51,6 +51,9 @@ defmodule Capstan.Binlog.TableMap do
           null_bitmap: binary(),
           signedness: binary() | nil,
           default_charset: binary() | nil,
+          column_charset: binary() | nil,
+          enum_set_default_charset: binary() | nil,
+          enum_set_column_charset: binary() | nil,
           column_names: [String.t()],
           set_str_values: [[String.t()]],
           enum_str_values: [[String.t()]]
@@ -65,6 +68,9 @@ defmodule Capstan.Binlog.TableMap do
     :null_bitmap,
     :signedness,
     :default_charset,
+    :column_charset,
+    :enum_set_default_charset,
+    :enum_set_column_charset,
     :column_names,
     :set_str_values,
     :enum_str_values
@@ -142,9 +148,12 @@ defmodule Capstan.Binlog.Decoder do
   # tolerated (scanned past by their length), never failed on.
   @tlv_signedness 1
   @tlv_default_charset 2
+  @tlv_column_charset 3
   @tlv_column_name 4
   @tlv_set_str_value 5
   @tlv_enum_str_value 6
+  @tlv_enum_set_default_charset 10
+  @tlv_enum_set_column_charset 11
 
   @typedoc "A single GTID: `{server_uuid, transaction_sequence_number}`."
   @type gtid :: {String.t(), pos_integer()}
@@ -318,6 +327,9 @@ defmodule Capstan.Binlog.Decoder do
       null_bitmap: null_bitmap,
       signedness: Map.get(tlvs, :signedness),
       default_charset: Map.get(tlvs, :default_charset),
+      column_charset: Map.get(tlvs, :column_charset),
+      enum_set_default_charset: Map.get(tlvs, :enum_set_default_charset),
+      enum_set_column_charset: Map.get(tlvs, :enum_set_column_charset),
       column_names: Map.get(tlvs, :column_names, []),
       set_str_values: Map.get(tlvs, :set_str_values, []),
       enum_str_values: Map.get(tlvs, :enum_str_values, [])
@@ -340,6 +352,13 @@ defmodule Capstan.Binlog.Decoder do
 
   defp store_tlv(@tlv_signedness, value, acc), do: Map.put(acc, :signedness, value)
   defp store_tlv(@tlv_default_charset, value, acc), do: Map.put(acc, :default_charset, value)
+  defp store_tlv(@tlv_column_charset, value, acc), do: Map.put(acc, :column_charset, value)
+
+  defp store_tlv(@tlv_enum_set_default_charset, value, acc),
+    do: Map.put(acc, :enum_set_default_charset, value)
+
+  defp store_tlv(@tlv_enum_set_column_charset, value, acc),
+    do: Map.put(acc, :enum_set_column_charset, value)
 
   defp store_tlv(@tlv_column_name, value, acc),
     do: Map.put(acc, :column_names, read_str_list(value))

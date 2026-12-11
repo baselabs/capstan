@@ -46,7 +46,10 @@ defmodule Capstan.Snapshot.ChunkReaderTest do
       bracket = capture_bracket(recorded(agent))
 
       assert bracket == [
-               "SET SESSION lock_wait_timeout = 5",
+               "SET SESSION lock_wait_timeout = 5, SESSION time_zone = '+00:00', " <>
+                 "SESSION character_set_results = NULL, SESSION sql_mode = " <>
+                 "TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), " <>
+                 "',PAD_CHAR_TO_FULL_LENGTH,', ','))",
                "LOCK TABLES `test`.`t` READ",
                "SELECT @@global.gtid_executed",
                "START TRANSACTION WITH CONSISTENT SNAPSHOT",
@@ -95,9 +98,9 @@ defmodule Capstan.Snapshot.ChunkReaderTest do
       assert %Chunk{table: {"test", "t"}, seq: 0, g: @gtid} = chunk
 
       assert chunk.rows == [
-               %{"id" => "1", "v" => "10"},
-               %{"id" => "2", "v" => "20"},
-               %{"id" => "3", "v" => "30"}
+               %{"id" => 1, "v" => 10},
+               %{"id" => 2, "v" => 20},
+               %{"id" => 3, "v" => 30}
              ]
 
       # max_pk is the canonical PK of the last row (id=3), an integer via PrimaryKey.canonical/2.
@@ -119,7 +122,7 @@ defmodule Capstan.Snapshot.ChunkReaderTest do
       # NOT final; the cursor advances to the 2nd row (id 2) — the look-ahead row (id 3) is dropped,
       # re-read as the head of page 2.
       assert {:ok, chunk1, false, reader2} = ChunkReader.read_chunk(reader, :start)
-      assert Enum.map(chunk1.rows, & &1["id"]) == ["1", "2"]
+      assert Enum.map(chunk1.rows, & &1["id"]) == [1, 2]
       assert chunk1.max_pk == 2
 
       # Page 2: only 2 rows exist beyond id 2 (== chunk_size, no look-ahead row) ⇒ this IS the final
@@ -127,7 +130,7 @@ defmodule Capstan.Snapshot.ChunkReaderTest do
       # sink only ever saw a silent {:done} next — never final_chunk?: true for this table.
       set_chunk_rows(agent, [["3", "30"], ["4", "40"]])
       assert {:ok, chunk2, true, _reader3} = ChunkReader.read_chunk(reader2, chunk1.max_pk)
-      assert Enum.map(chunk2.rows, & &1["id"]) == ["3", "4"]
+      assert Enum.map(chunk2.rows, & &1["id"]) == [3, 4]
       assert chunk2.max_pk == 4
     end
 
@@ -274,7 +277,7 @@ defmodule Capstan.Snapshot.ChunkReaderTest do
 
       assert {:ok, chunk, _final?, _reader} = ChunkReader.read_chunk(reader, :start)
 
-      assert [%{"code" => "Z", "v" => "5"}] = chunk.rows
+      assert [%{"code" => "Z", "v" => 5}] = chunk.rows
       assert Enum.map(chunk.rows, &Map.keys/1) == [["code", "v"]] |> Enum.map(&Enum.sort/1)
     end
 
@@ -450,8 +453,7 @@ defmodule Capstan.Snapshot.ChunkReaderTest do
       # The locked capture is an EXACT lower bound: 0 violations across every capture under load.
       assert captures != []
 
-      assert violations == [],
-             "locked capture violated the exact-G lower bound: #{inspect(violations)}"
+      unless Enum.empty?(violations), do: flunk("locked capture violated the exact-G lower bound")
 
       Query.close(query)
     end
@@ -472,7 +474,7 @@ defmodule Capstan.Snapshot.ChunkReaderTest do
         {:ok, [[g]]} = Query.query(query, "SELECT @@GLOBAL.gtid_executed")
         {:ok, rows} = Query.query(query, "SELECT `id`, `seq` FROM #{qualified()} ORDER BY `id`")
         {:ok, _} = Query.query(query, "COMMIT")
-        {g, seq_view(Enum.map(rows, fn [id, seq] -> %{"id" => id, "seq" => seq} end))}
+        {g, Map.new(rows, fn [id, seq] -> {String.to_integer(id), String.to_integer(seq)} end)}
       end
 
       %{captures: captures, violations: violations} = run_exact_g_proof(bare_capture)
@@ -674,9 +676,7 @@ defmodule Capstan.Snapshot.ChunkReaderTest do
   end
 
   defp seq_view(rows) do
-    Map.new(rows, fn %{"id" => id, "seq" => seq} ->
-      {String.to_integer(id), String.to_integer(seq)}
-    end)
+    Map.new(rows, fn %{"id" => id, "seq" => seq} -> {id, seq} end)
   end
 
   defp reset_hot_rows(_writers) do
@@ -730,7 +730,7 @@ defmodule Capstan.Snapshot.ChunkReaderTest do
     end
   end
 
-  defp chunk_ids(chunk), do: Enum.map(chunk.rows, fn %{"id" => id} -> String.to_integer(id) end)
+  defp chunk_ids(chunk), do: Enum.map(chunk.rows, &Map.fetch!(&1, "id"))
 
   defp live_conn(database) do
     [

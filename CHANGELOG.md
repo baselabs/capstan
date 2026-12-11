@@ -6,6 +6,13 @@ All notable changes to capstan are documented here. The format follows
 
 ## [Unreleased]
 
+- **Breaking:** Snapshot records use the same typed Elixir values as streamed records. Update
+  snapshot sinks that parse numeric or temporal strings. Streamed fixed-width `BINARY(n)` values
+  include the column's NUL padding, matching the stored width.
+- Decode MySQL `FLOAT`, `DOUBLE`, `YEAR` and `BIT` row images. Signedness follows MySQL's bitmap
+  ordering, including `YEAR` and excluding `BIT`.
+- Deliver zero `DATE` as `:zero_date` and zero `DATETIME` and `TIMESTAMP` as
+  `:zero_datetime`. Decode embedded SQL values in JSON through MySQL's JSON representation.
 - Update the `yaml_elixir` development dependency (pulled in by `mix_audit`) to 2.13.0 in the library and the reference example, for EEF-CVE-2026-140436.
 - Publish Hex releases through the shared Hex action: CI qualifies the package and docs archives declared in `.github/hex-packages.json`, and the dispatch-only publish workflow uploads those exact archives with GitHub workload identity, then reads them back; no stored Hex key is used.
 - Run every CI step under bash with `pipefail`, including the reference example job that sets its own working directory, so a failure behind a pipe fails its step; the MySQL init script passes the root password through `MYSQL_PWD`, not its arguments.

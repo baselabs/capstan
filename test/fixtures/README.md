@@ -242,3 +242,32 @@ MIX_ENV=test mix run -e 'Capstan.FixtureCapture.capture_only!(["zstd_small", "zs
 - `zstd_repetitive` — highly repetitive rows (RLE-shaped literals and repeat offsets).
 - `zstd_multi` — several transactions in sequence: one frame per payload,
   exercising frame-to-frame state resets (repeat offsets back to `{1,4,8}`).
+
+### `typed_values_80` and `typed_values_84`
+
+Captured with MySQL 8.0.46 and 8.4.13 on the FULL-metadata substrate. Keep events
+02, 07, 08, 12, and 13 from each capture. Both table maps carry signedness bytes
+`0x6D 0x00`. The first row tests the bit alignment, fractional zero temporals, and
+opaque JSON values. The update stores a partly zero DATE that the decoder must refuse.
+
+Use this setup and the two statements with `Capstan.FixtureCapture.capture_scenario!/1`.
+
+```sql
+SET SESSION sql_mode='';
+DROP TABLE IF EXISTS typed_values;
+CREATE TABLE typed_values (
+  f FLOAT, a TINYINT UNSIGNED, d DOUBLE UNSIGNED, b TINYINT, y YEAR,
+  c TINYINT UNSIGNED, bits BIT(9), e TINYINT, g TINYINT UNSIGNED, i TINYINT, z DATE,
+  dt DATETIME(3), ts TIMESTAMP(6), j JSON, bad DATE
+) ENGINE=InnoDB;
+
+INSERT INTO typed_values VALUES (
+  0.1, 255, 5.25, -1, 2155, 255, b'100000001', -1, 255, -1,
+  '0000-00-00', '0000-00-00 00:00:00.000', '0000-00-00 00:00:00.000000',
+  JSON_ARRAY(CAST(42.125 AS DECIMAL(6,3)), CAST('2026-05-08' AS DATE),
+    CAST('2026-05-08 09:10:11.123' AS DATETIME(3)), CAST('-25:30:45.1234' AS TIME(4)),
+    CAST(X'00FF' AS BINARY)),
+  '2026-05-08'
+);
+UPDATE typed_values SET bad = '2026-00-08';
+```

@@ -23,6 +23,18 @@ defmodule Capstan.Binlog.RowsTest do
     tuple
   end
 
+  test "a fixed-width string with missing collation metadata cannot be cast as CHAR or BINARY" do
+    table = table_map("all_types", "07-table_map.bin")
+    event = rows_tuple("all_types", "08-write_rows.bin")
+    without_collation = %{table | default_charset: nil, column_charset: nil}
+
+    assert match?(
+             {:error, {:unsupported_column_type, %{reason: :missing_character_collation}}},
+             Rows.decode(event, without_collation)
+           ),
+           "missing collation allowed an ambiguous fixed-width string"
+  end
+
   describe "all_types — every C1-supported type, INSERT boundary values (real fixture)" do
     setup do
       tm = table_map("all_types", "07-table_map.bin")

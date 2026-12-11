@@ -31,7 +31,7 @@ defmodule Capstan.Snapshot.ChunkReader do
   value. The projection is EXPLICIT (never `SELECT *`) so the chunk carries the full row image
   and the per-chunk fingerprint is well-defined.
 
-  ## Halts (value-free atoms; design § Preconditions)
+  ## Value-free halts
 
   Faults are classified POSITIONALLY, by which phase of the pinned sequence failed — this is
   how the reader honours the forward-finding that `Capstan.Query.query/2` scrubs the
@@ -53,6 +53,8 @@ defmodule Capstan.Snapshot.ChunkReader do
       it halts immediately without spending the budget. (The other drift arm — an observed
       `%Capstan.SchemaChange{}` on the table — is the coordinator's; the reader owns the
       fingerprint arm.)
+    * **`{:unsupported_column_type, detail}`** — the column's type or value cannot be decoded.
+      The reader halts before emitting the chunk.
 
   Budgeted faults reuse `Capstan.CheckpointStore.retry_decision/2` — the shared counter, never
   re-derived — so retry semantics cannot drift from C1. Permanence is classified POSITIONALLY,
@@ -74,6 +76,7 @@ defmodule Capstan.Snapshot.ChunkReader do
   never rendered). No row value or cursor is ever logged or telemetered here.
   """
 
+  alias Capstan.Casting.Types
   alias Capstan.CheckpointStore
   alias Capstan.Query
   alias Capstan.Snapshot.Chunk
@@ -113,7 +116,7 @@ defmodule Capstan.Snapshot.ChunkReader do
           pk_charsets: [nil | String.t()],
           pk_collations: [nil | String.t()],
           pk_indices: [non_neg_integer()],
-          projection: [String.t()],
+          projection: [{String.t(), Types.text_type()}],
           fingerprint: String.t(),
           chunk_size: pos_integer(),
           lock_wait_timeout: pos_integer(),
@@ -138,6 +141,8 @@ defmodule Capstan.Snapshot.ChunkReader do
     :seq
   ]
 
+  @type error :: atom() | Types.unsupported()
+
   @typedoc """
   The result of `read_chunk/2`:
 
@@ -151,12 +156,12 @@ defmodule Capstan.Snapshot.ChunkReader do
     * `{:done, reader}` — the page from `cursor` is empty; the table is fully paged. Under the
       look-ahead a NON-empty table's last chunk is already `final?: true`, so this arises only
       for an empty table (a `:start` read that returns no rows).
-    * `{:error, reason}` — a value-free halt atom.
+    * `{:error, reason}` — a value-free halt, including a type or value refusal.
   """
   @type read_result ::
           {:ok, Chunk.t(), boolean(), t()}
           | {:done, t()}
-          | {:error, atom()}
+          | {:error, error()}
 
   ## ---------------------------------------------------------------------------
   ## open/3 — introspect the PK, capture the baseline projection + fingerprint
@@ -181,16 +186,15 @@ defmodule Capstan.Snapshot.ChunkReader do
   Returns `{:ok, t()}` or a value-free `{:error, reason}` — an introspection halt
   (`:snapshot_table_no_primary_key`, `:snapshot_pk_unsupported_type`) surfaces unchanged; a
   transient fault reading `information_schema` (the PK introspection or the column list) surfaces
-  `:snapshot_chunk_read_failed`.
+  `:snapshot_chunk_read_failed`. An unsupported column type halts at open.
   """
-  @spec open(Query.t(), {String.t(), String.t()}, keyword()) :: {:ok, t()} | {:error, atom()}
+  @spec open(Query.t(), {String.t(), String.t()}, keyword()) :: {:ok, t()} | {:error, error()}
   def open(%Query{} = query, {schema, table}, opts \\ [])
       when is_binary(schema) and is_binary(table) do
     with {:ok, key} <- introspect_key(query, {schema, table}),
          {:ok, column_rows} <- read_columns_for_open(query, schema, table),
+         {:ok, projection} <- projection_of(column_rows),
          :ok <- check_order_contract(query, key) do
-      projection = projection_of(column_rows)
-
       {:ok,
        %__MODULE__{
          query: query,
@@ -290,7 +294,8 @@ defmodule Capstan.Snapshot.ChunkReader do
 
   Returns a `t:read_result/0`. The produced `%Capstan.Snapshot.Chunk{}`
   carries `g` (the exact lower bound), `rows` (the full row images as `column => value` maps),
-  and `max_pk` (the canonical PK of the last row — the value the cursor advances to). Faults are
+  and `max_pk` (the canonical PK of the last row — the value the cursor advances to). Values
+  use the same Elixir terms as streamed records. Faults are
   classified positionally to `:snapshot_lock_unavailable` / `:snapshot_chunk_read_failed`; a
   fingerprint change halts `:snapshot_schema_drifted`.
   """
@@ -346,7 +351,11 @@ defmodule Capstan.Snapshot.ChunkReader do
     with :ok <- check_fingerprint(reader),
          {:ok, g, rows} <- run_capture(reader, cursor) do
       {kept, final?} = split_lookahead(rows, reader.chunk_size)
-      {:ok, build_chunk(reader, g, kept), final?}
+
+      case build_chunk(reader, g, kept) do
+        {:ok, chunk} -> {:ok, chunk, final?}
+        {:error, reason} -> {:permanent, reason}
+      end
     end
   end
 
@@ -416,23 +425,42 @@ defmodule Capstan.Snapshot.ChunkReader do
   ## ---------------------------------------------------------------------------
 
   defp build_chunk(reader, g, rows) do
-    %Chunk{
-      table: {reader.schema, reader.table},
-      seq: reader.seq,
-      g: g,
-      rows: Enum.map(rows, &row_record(reader, &1)),
-      max_pk: max_pk(reader, rows)
-    }
+    rows
+    |> Enum.reduce_while({:ok, []}, fn row, {:ok, records} ->
+      case row_record(reader.projection, row, %{}) do
+        {:ok, record} -> {:cont, {:ok, [record | records]}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, records} ->
+        {:ok,
+         %Chunk{
+           table: {reader.schema, reader.table},
+           seq: reader.seq,
+           g: g,
+           rows: Enum.reverse(records),
+           max_pk: max_pk(reader, rows)
+         }}
+
+      {:error, _} = error ->
+        error
+    end
   end
 
   # A full row image as a `column_name => value` map — over EXACTLY the table's projection.
   # The appended WEIGHT_STRING cursor columns ride the chunk SELECT but are dropped here:
   # a delivered record's keys are the table's columns, exactly as a streamed change's would
   # be (ADR-0012 finding 6 — weight bytes are cursor-internal and never delivered).
-  defp row_record(reader, row) do
-    projection = Enum.take(row, length(reader.projection))
-    Map.new(Enum.zip(reader.projection, projection))
+  defp row_record([], _weight_cells, record), do: {:ok, record}
+
+  defp row_record([{column, type} | projection], [value | rest], record) do
+    with {:ok, term} <- Types.cast_text(type, value) do
+      row_record(projection, rest, Map.put(record, column, term))
+    end
   end
+
+  defp row_record([_ | _], [], _record), do: {:error, :snapshot_chunk_read_failed}
 
   defp max_pk(_reader, []), do: nil
 
@@ -508,8 +536,14 @@ defmodule Capstan.Snapshot.ChunkReader do
   ## SQL builders (identifiers backtick-quoted; the cursor is a value literal — Rule 1)
   ## ---------------------------------------------------------------------------
 
-  defp set_timeout_sql(reader),
-    do: "SET SESSION lock_wait_timeout = #{reader.lock_wait_timeout}"
+  # Match the binlog's UTC timestamp, original column encoding and unpadded
+  # CHAR. The query session is private to the snapshot.
+  defp set_timeout_sql(reader) do
+    "SET SESSION lock_wait_timeout = #{reader.lock_wait_timeout}, " <>
+      "SESSION time_zone = '+00:00', SESSION character_set_results = NULL, " <>
+      "SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), " <>
+      "',PAD_CHAR_TO_FULL_LENGTH,', ','))"
+  end
 
   defp lock_sql(reader), do: "LOCK TABLES #{qualified(reader)} READ"
 
@@ -584,19 +618,23 @@ defmodule Capstan.Snapshot.ChunkReader do
     end
   end
 
-  # The select list: each projection column as its identifier, except a string PK column which
-  # projects its raw column bytes, plus the appended WEIGHT_STRING columns (string pk columns
-  # in ordinal order).
+  # Project each typed column and append the WEIGHT_STRING columns in string PK order.
   defp select_list(reader) do
+    string_keys = string_pk_columns(reader)
+
     columns =
-      reader.projection
-      |> Enum.map(fn col ->
-        if col in string_pk_columns(reader),
-          do: "CAST(#{ident(col)} AS BINARY)",
-          else: ident(col)
+      Enum.map(reader.projection, fn
+        {col, type} when type in [:float, :double] ->
+          # A plain FLOAT or a fixed-scale FLOAT/DOUBLE may format with reduced
+          # precision. Multiplication by an approximate numeric 1 promotes the
+          # result to an unrestricted DOUBLE without changing the stored IEEE value.
+          "#{ident(col)} * 1e0"
+
+        {col, _type} ->
+          if col in string_keys, do: "CAST(#{ident(col)} AS BINARY)", else: ident(col)
       end)
 
-    weights = Enum.map(string_pk_columns(reader), &"WEIGHT_STRING(#{ident(&1)})")
+    weights = Enum.map(string_keys, &"WEIGHT_STRING(#{ident(&1)})")
     Enum.join(columns ++ weights, ", ")
   end
 
@@ -628,7 +666,16 @@ defmodule Capstan.Snapshot.ChunkReader do
   defp projection_of(column_rows) do
     column_rows
     |> Enum.sort_by(fn [_name, _type, ordinal] -> String.to_integer(ordinal) end)
-    |> Enum.map(fn [name, _type, _ordinal] -> name end)
+    |> Enum.reduce_while({:ok, []}, fn [name, type, _ordinal], {:ok, projection} ->
+      case Types.text_type(type) do
+        {:ok, type} -> {:cont, {:ok, [{name, type} | projection]}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, projection} -> {:ok, Enum.reverse(projection)}
+      {:error, _} = error -> error
+    end
   end
 
   # A stable structural fingerprint over the ordinal `(name, column_type)` pairs. Any add / drop
@@ -645,7 +692,7 @@ defmodule Capstan.Snapshot.ChunkReader do
   end
 
   defp pk_indices(pk_columns, projection) do
-    Enum.map(pk_columns, fn col -> Enum.find_index(projection, &(&1 == col)) end)
+    Enum.map(pk_columns, fn col -> Enum.find_index(projection, &match?({^col, _}, &1)) end)
   end
 
   # A single-quoted SQL string literal (schema/table are structural identity, not a row value);

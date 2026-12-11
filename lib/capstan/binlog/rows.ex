@@ -29,7 +29,7 @@ defmodule Capstan.Binlog.Rows do
     * **Signedness.** The per-column signedness bit is resolved from TLV type 1 and
       passed to the caster. A numeric column with no signedness bitmap fails closed
       rather than defaulting to signed.
-    * **Unsupported column (`SET`, JSON opaque, unknown type/meta).** Any caster error
+    * **Unsupported type or value.** Any caster error
       aborts the whole decode; a partial or raw-passthrough row is never emitted.
     * **Truncated image.** If the raw bytes are too short to hold even a row's NULL
       bitmap, the decode returns `{:error, {:truncated_row_image, _}}` rather than
@@ -43,6 +43,7 @@ defmodule Capstan.Binlog.Rows do
 
   alias Capstan.Binlog.{Decoder, TableMap}
   alias Capstan.Casting.Types
+  alias Capstan.Protocol.Packet
 
   @typedoc "A decoded row: present columns keyed by name, present-null columns as `nil`."
   @type row :: %{optional(String.t()) => term()}
@@ -178,9 +179,10 @@ defmodule Capstan.Binlog.Rows do
   defp build_plan(%TableMap{column_types: types, column_metadata: blob} = table_map) do
     with {:ok, metas} <- Types.parse_col_meta(types, blob),
          :ok <- check_column_names(table_map.column_names, types),
-         {:ok, signed_flags} <- signedness_flags(metas, table_map.signedness) do
+         {:ok, signed_flags} <- signedness_flags(metas, table_map.signedness),
+         {:ok, string_metas} <- qualify_string_metas(metas, table_map) do
       str_lists = enum_set_values(metas, table_map.enum_str_values, table_map.set_str_values)
-      {:ok, Enum.zip([table_map.column_names, metas, signed_flags, str_lists])}
+      {:ok, Enum.zip([table_map.column_names, string_metas, signed_flags, str_lists])}
     end
   end
 
@@ -214,6 +216,8 @@ defmodule Capstan.Binlog.Rows do
 
   defp numeric?({:int, _width}), do: true
   defp numeric?({:decimal, _precision, _scale}), do: true
+  defp numeric?({:float, _width}), do: true
+  defp numeric?(:year), do: true
   defp numeric?(_meta), do: false
 
   defp signedness_bit(signedness, numeric_index) do
@@ -242,6 +246,72 @@ defmodule Capstan.Binlog.Rows do
 
   defp enum_set_values([_meta | rest], enum_values, set_values, acc),
     do: enum_set_values(rest, enum_values, set_values, [[] | acc])
+
+  # MySQL indexes collations over two separate column sequences. Knowing the
+  # collation restores BINARY padding and converts the SET separator to the
+  # members' encoding, exactly as Field_set::val_str does.
+  defp qualify_string_metas(metas, table) do
+    collations = %{
+      string: collations(table.default_charset, table.column_charset),
+      enum_set: collations(table.enum_set_default_charset, table.enum_set_column_charset)
+    }
+
+    {metas, _indices} =
+      Enum.map_reduce(metas, %{string: 0, enum_set: 0}, fn
+        {type, _} = meta, indices when type in [:varstring, :char, :blob] ->
+          qualify_string(meta, :string, indices, collations)
+
+        {type, _} = meta, indices when type in [:enum, :set] ->
+          qualify_string(meta, :enum_set, indices, collations)
+
+        meta, indices ->
+          {meta, indices}
+      end)
+
+    if :missing_collation in metas,
+      do: {:error, {:unsupported_column_type, %{reason: :missing_character_collation}}},
+      else: {:ok, metas}
+  end
+
+  defp qualify_string(meta, group, indices, collations) do
+    %{^group => index} = indices
+    %{^group => {default, overrides}} = collations
+    collation = Map.get(overrides, index, default)
+    {qualify_string(meta, collation), %{indices | group => index + 1}}
+  end
+
+  defp qualify_string({:char, length}, 63), do: {:binary, length}
+  defp qualify_string({type, _length}, nil) when type in [:char, :set], do: :missing_collation
+  defp qualify_string({:set, length}, collation), do: {:set, length, set_separator(collation)}
+  defp qualify_string(meta, _collation), do: meta
+
+  defp collations(defaults, nil) when is_binary(defaults) do
+    {default, rest} = Packet.lenenc_int(defaults)
+    {default, rest |> collation_numbers() |> Enum.chunk_every(2) |> Map.new(&List.to_tuple/1)}
+  end
+
+  defp collations(nil, columns) when is_binary(columns) do
+    overrides = columns |> collation_numbers() |> Enum.with_index(&{&2, &1}) |> Map.new()
+    {nil, overrides}
+  end
+
+  defp collations(nil, nil), do: {nil, %{}}
+
+  defp collation_numbers(<<>>), do: []
+
+  defp collation_numbers(binary) do
+    {number, rest} = Packet.lenenc_int(binary)
+    [number | collation_numbers(rest)]
+  end
+
+  # The UTF-16, UCS-2 and UTF-32 families are the MySQL charsets whose encoding
+  # of an ASCII comma differs from the ASCII byte. IDs come from MySQL's charsets.
+  defp set_separator(id) when id in [35, 54, 55, 90, 159] or id in 101..124 or id in 128..151,
+    do: <<?,::16-big>>
+
+  defp set_separator(id) when id in [56, 62], do: <<?,::16-little>>
+  defp set_separator(id) when id in [60, 61] or id in 160..183, do: <<?,::32-big>>
+  defp set_separator(_id), do: ","
 
   # ---- Q3 wrong-schema guard ------------------------------------------------------
 

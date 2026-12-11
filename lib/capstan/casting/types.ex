@@ -1,7 +1,7 @@
 defmodule Capstan.Casting.Types do
   @moduledoc """
-  Casts one column's raw row-image bytes to an Elixir term, and owns the per-column
-  metadata-width split of a `TABLE_MAP`'s raw `column_metadata` blob.
+  Casts binlog row images and snapshot query values to Elixir terms. Parses the
+  per-column metadata in a `TABLE_MAP` event.
 
   This is the silent-wrong-value surface of C1, so the whole module is built around
   *never emitting a plausible-but-wrong value*. Three failure modes get first-class
@@ -14,9 +14,8 @@ defmodule Capstan.Casting.Types do
     * **`SET` masquerading as `ENUM`.** Both are wire type `254` (`MYSQL_TYPE_STRING`)
       and are distinguishable only by the STRING metadata pair (byte 0 real-type:
       `247` = `ENUM`, `248` = `SET`). `SET`'s row image is packed as a bitfield, not an
-      index, so an enum-style decode would be silently wrong. C1 defers `SET`
-      (roadmap row C4): `parse_col_meta/2` unpacks the pair to *detect* it and `cast/4`
-      **fails closed** with `:unsupported_column_type`.
+      index, so an enum-style decode would be silently wrong. `parse_col_meta/2`
+      unpacks the pair so each caster receives the correct representation.
     * **Meta-driven widths.** Fractional-second width, decimal precision/scale, blob
       length-prefix width and string length all come from the metadata, not the type
       byte. A fixed-width assumption both mis-values the column *and* desynchronises
@@ -26,7 +25,7 @@ defmodule Capstan.Casting.Types do
 
   ## Fail-closed contract
 
-  Both entry points return `{:error, {:unsupported_column_type, detail}}` rather than a
+  Both paths return `{:error, {:unsupported_column_type, detail}}` rather than a
   value whenever the type, its metadata, or a decoded temporal component is one C1 does
   not faithfully support. The owner (`Capstan.Assembler`) turns that into a stream halt, exactly as
   it does for the registry's `{:error, :unmapped_table_id}` — a column C1 cannot decode
@@ -40,9 +39,13 @@ defmodule Capstan.Casting.Types do
   @type_tiny 1
   @type_short 2
   @type_long 3
+  @type_float 4
+  @type_double 5
   @type_longlong 8
   @type_int24 9
   @type_date 10
+  @type_year 13
+  @type_bit 16
   @type_timestamp2 17
   @type_datetime2 18
   @type_time2 19
@@ -58,6 +61,26 @@ defmodule Capstan.Casting.Types do
   @real_enum 247
   @real_set 248
 
+  @text_types Map.new(
+                for {type, names} <- [
+                      integer: ~w(tinyint smallint mediumint int bigint year),
+                      float: ~w(float),
+                      double: ~w(double),
+                      decimal: ~w(decimal),
+                      date: ~w(date),
+                      datetime: ~w(datetime),
+                      timestamp: ~w(timestamp),
+                      time: ~w(time),
+                      json: ~w(json),
+                      binary: ~w(char varchar binary varbinary enum set
+                           tinyblob blob mediumblob longblob tinytext text mediumtext longtext
+                           geometry point linestring polygon multipoint multilinestring
+                           multipolygon geometrycollection)
+                    ],
+                    name <- names,
+                    do: {name, type}
+              )
+
   @typedoc """
   A single column's parsed metadata — self-describing enough for `cast/4` to decode the
   value, produced by `parse_col_meta/2`.
@@ -68,7 +91,12 @@ defmodule Capstan.Casting.Types do
           | {:varstring, non_neg_integer()}
           | {:char, non_neg_integer()}
           | {:enum, 1 | 2}
-          | {:set, 1 | 2}
+          | {:set, 1..8}
+          | {:set, 1..8, binary()}
+          | {:binary, non_neg_integer()}
+          | {:float, 32 | 64}
+          | {:bit, 1..64}
+          | :year
           | {:blob, 1..4}
           | {:datetime, 0..6}
           | {:timestamp, 0..6}
@@ -79,6 +107,19 @@ defmodule Capstan.Casting.Types do
 
   @typedoc "The fail-closed signal: a type/meta/value C1 refuses rather than mis-decode."
   @type unsupported :: {:unsupported_column_type, map()}
+
+  @type text_type ::
+          :integer
+          | :float
+          | :double
+          | :decimal
+          | {:bit, 1..64}
+          | :date
+          | :datetime
+          | :timestamp
+          | :time
+          | :json
+          | :binary
 
   # dig2bytes[n] = bytes needed to hold n leftover decimal digits (MySQL decimal.c).
   @dig2bytes {0, 1, 1, 2, 2, 3, 3, 4, 4, 4}
@@ -118,6 +159,15 @@ defmodule Capstan.Casting.Types do
   defp take_meta(@type_long, blob), do: {:ok, {:int, 4}, blob}
   defp take_meta(@type_longlong, blob), do: {:ok, {:int, 8}, blob}
   defp take_meta(@type_date, blob), do: {:ok, :date, blob}
+  defp take_meta(@type_year, blob), do: {:ok, :year, blob}
+
+  defp take_meta(@type_float, <<4, rest::binary>>), do: {:ok, {:float, 32}, rest}
+  defp take_meta(@type_double, <<8, rest::binary>>), do: {:ok, {:float, 64}, rest}
+
+  # BIT metadata stores the remainder bits first, followed by the number of whole bytes.
+  defp take_meta(@type_bit, <<bits, bytes, rest::binary>>)
+       when bits in 0..7 and (bits + bytes * 8) in 1..64,
+       do: {:ok, {:bit, bits + bytes * 8}, rest}
 
   # NEWDECIMAL: 2 bytes = precision, scale.
   defp take_meta(@type_newdecimal, <<precision, scale, rest::binary>>),
@@ -157,8 +207,7 @@ defmodule Capstan.Casting.Types do
   defp take_meta(@type_geometry, <<length_bytes, rest::binary>>) when length_bytes in 1..4,
     do: {:ok, {:geometry, length_bytes}, rest}
 
-  # Every other type byte (FLOAT, DOUBLE, BIT, YEAR, old DECIMAL, ...) is refused: its
-  # meta width is not enumerated, so decoding cannot continue safely.
+  # Unrecognized types (including legacy DECIMAL) and malformed metadata cannot be skipped.
   defp take_meta(_type, _blob), do: {:error, :unknown_wire_type}
 
   # STRING metadata decode (MySQL log_event.cc). For a long CHAR the high length bits
@@ -185,18 +234,36 @@ defmodule Capstan.Casting.Types do
     * `col_meta` — the column's `t:col_meta/0` from `parse_col_meta/2`.
     * `signed?` — the resolved signedness bit (`true` = signed). Consumed only by
       integer casts; supplied by the caller from TLV type 1.
-    * `str_values` — the allowed member strings for an `ENUM` column, `[]` otherwise.
+    * `str_values` — the allowed member strings for an `ENUM` or `SET` column, `[]` otherwise.
     * `bytes` — the remaining row-image bytes, positioned at this column's value.
 
   Returns `{:ok, value, rest}` with the bytes this column consumed removed, or
-  `{:error, {:unsupported_column_type, detail}}` (`SET`, JSON opaque, or an
-  out-of-range temporal/enum) — never a wrong value and never a raw passthrough.
+  `{:error, {:unsupported_column_type, detail}}` when a value cannot be decoded.
   """
   @spec cast(col_meta(), boolean(), [String.t()], binary()) ::
           {:ok, term(), binary()} | {:error, unsupported()}
   def cast(col_meta, signed?, str_values, bytes)
 
   def cast({:int, width}, signed?, _str, bytes), do: cast_int(width, signed?, bytes)
+
+  def cast({:float, size}, _signed?, _str, bytes) do
+    case bytes do
+      <<value::float-size(^size)-little, rest::binary>> -> {:ok, value, rest}
+      _ -> unsupported(:invalid_float)
+    end
+  end
+
+  def cast(:year, _signed?, _str, <<year, rest::binary>>),
+    do: {:ok, year + if(year == 0, do: 0, else: 1900), rest}
+
+  def cast({:bit, size}, _signed?, _str, bytes) do
+    padding = rem(8 - rem(size, 8), 8)
+
+    case bytes do
+      <<0::size(^padding), value::bitstring-size(^size), rest::binary>> -> {:ok, value, rest}
+      _ -> unsupported(:invalid_bit)
+    end
+  end
 
   def cast({:decimal, precision, scale}, _signed?, _str, bytes),
     do: cast_decimal(precision, scale, bytes)
@@ -206,6 +273,15 @@ defmodule Capstan.Casting.Types do
 
   def cast({:char, length}, _signed?, _str, bytes),
     do: cast_var_length(prefix_bytes(length), bytes)
+
+  def cast({:binary, length}, _signed?, _str, bytes) do
+    {:ok, value, rest} = cast_var_length(prefix_bytes(length), bytes)
+    padding = length - byte_size(value)
+
+    if padding >= 0,
+      do: {:ok, <<value::binary, 0::size(padding * 8)>>, rest},
+      else: unsupported(:invalid_binary_length)
+  end
 
   def cast({:blob, length_bytes}, _signed?, _str, bytes),
     do: cast_var_length(length_bytes, bytes)
@@ -220,12 +296,14 @@ defmodule Capstan.Casting.Types do
     do: cast_enum(pack_len, str_values, bytes)
 
   # SET (C4a): the wire value is a pack_len-byte little-endian BITMAP over the column's
-  # member list (bit i = member i, in declaration order). MySQL's text form is the
-  # selected members joined with "," — we deliver exactly that string; an empty set is "".
-  def cast({:set, pack_len}, _signed?, str_values, bytes) do
+  # member list (bit i = member i, in declaration order). Match MySQL's text form.
+  def cast({:set, pack_len}, signed?, str_values, bytes),
+    do: cast({:set, pack_len, ","}, signed?, str_values, bytes)
+
+  def cast({:set, pack_len, separator}, _signed?, str_values, bytes) do
     case bytes do
       <<bitmap::size(^pack_len)-unit(8)-little, rest::binary>> ->
-        cast_set_bitmap(bitmap, str_values, pack_len, rest)
+        cast_set_bitmap(bitmap, str_values, separator, rest)
 
       _ ->
         {:error, {:unsupported_column_type, %{reason: :set_truncated, pack_len: pack_len}}}
@@ -240,6 +318,107 @@ defmodule Capstan.Casting.Types do
 
   def cast({:json, length_bytes}, _signed?, _str, bytes),
     do: cast_json(length_bytes, bytes)
+
+  @doc false
+  @spec text_type(binary()) :: {:ok, text_type()} | {:error, unsupported()}
+  def text_type("bit(" <> size), do: bit_text_type(size)
+
+  def text_type(column_type) do
+    [name | _] = String.split(column_type, ["(", " "], parts: 2)
+
+    case Map.fetch(@text_types, name) do
+      {:ok, _type} = type -> type
+      :error -> unsupported(:unknown_wire_type)
+    end
+  end
+
+  defp bit_text_type(size) do
+    case Integer.parse(size) do
+      {bits, ")"} when bits in 1..64 -> {:ok, {:bit, bits}}
+      _ -> unsupported(:invalid_bit)
+    end
+  end
+
+  @doc false
+  @spec cast_text(text_type(), binary() | nil) ::
+          {:ok, term()} | {:error, unsupported()}
+  def cast_text(_type, nil), do: {:ok, nil}
+  def cast_text(:binary, value), do: {:ok, value}
+
+  def cast_text(:integer, value) do
+    case Integer.parse(value) do
+      {integer, ""} -> {:ok, integer}
+      _ -> unsupported(:invalid_integer)
+    end
+  end
+
+  def cast_text(type, value) when type in [:float, :double] do
+    case Float.parse(value) do
+      {float, ""} when type == :double ->
+        {:ok, float}
+
+      {float, ""} ->
+        case cast({:float, 32}, true, [], <<float::float-32-little>>) do
+          {:ok, single, <<>>} -> {:ok, single}
+          {:error, _} = error -> error
+        end
+
+      _ ->
+        unsupported(:invalid_float)
+    end
+  end
+
+  def cast_text(:decimal, value) do
+    case Decimal.parse(value) do
+      {decimal, ""} -> {:ok, decimal}
+      _ -> unsupported(:invalid_decimal)
+    end
+  end
+
+  def cast_text({:bit, size}, value) do
+    case cast({:bit, size}, true, [], value) do
+      {:ok, bits, <<>>} -> {:ok, bits}
+      _ -> unsupported(:invalid_bit)
+    end
+  end
+
+  def cast_text(:date, "0000-00-00"), do: {:ok, :zero_date}
+  def cast_text(:date, <<"0000-", _::binary>>), do: unsupported({:invalid_date, :invalid_date})
+  def cast_text(:date, value), do: temporal_result(Date.from_iso8601(value), :invalid_date)
+
+  def cast_text(type, <<"0000-00-00 00:00:00", fraction::binary>>)
+      when type in [:datetime, :timestamp] do
+    if fraction in ["", ".0", ".00", ".000", ".0000", ".00000", ".000000"],
+      do: {:ok, :zero_datetime},
+      else: unsupported({:invalid_datetime, :invalid_date})
+  end
+
+  def cast_text(:datetime, <<"0000-", _::binary>>),
+    do: unsupported({:invalid_datetime, :invalid_date})
+
+  def cast_text(:datetime, value),
+    do: temporal_result(NaiveDateTime.from_iso8601(value), :invalid_datetime)
+
+  def cast_text(:timestamp, value) do
+    with {:ok, datetime} <- cast_text(:datetime, value) do
+      DateTime.from_naive(datetime, "Etc/UTC")
+    end
+  end
+
+  def cast_text(:time, <<"-", _rest::binary>>), do: unsupported({:invalid_time, :invalid_time})
+  def cast_text(:time, value), do: temporal_result(Time.from_iso8601(value), :invalid_time)
+
+  def cast_text(:json, value) do
+    case Jason.decode(value, floats: :decimals) do
+      {:ok, json} -> {:ok, json_numbers(json)}
+      {:error, _} -> unsupported(:invalid_json)
+    end
+  catch
+    {:json_unsupported, detail} -> {:error, {:unsupported_column_type, detail}}
+  end
+
+  defp temporal_result({:error, reason}, type), do: unsupported({type, reason})
+  defp temporal_result({:ok, _} = result, _type), do: result
 
   # ---- integers -------------------------------------------------------------------
 
@@ -260,11 +439,11 @@ defmodule Capstan.Casting.Types do
   # `prefix_size` = 1 or 2 (VARCHAR/CHAR) or 1..4 (BLOB) length-prefix bytes, LE.
   # A set bit beyond the declared member list is a metadata desync (the row names a
   # member the schema does not declare) — refuse, never guess.
-  defp cast_set_bitmap(bitmap, str_values, _pack_len, _rest)
+  defp cast_set_bitmap(bitmap, str_values, _separator, _rest)
        when bitmap >>> length(str_values) != 0,
        do: {:error, {:unsupported_column_type, %{reason: :set_member_out_of_range}}}
 
-  defp cast_set_bitmap(bitmap, str_values, _pack_len, rest) do
+  defp cast_set_bitmap(bitmap, str_values, separator, rest) do
     members =
       str_values
       |> Enum.with_index()
@@ -272,7 +451,8 @@ defmodule Capstan.Casting.Types do
         if (bitmap >>> i &&& 1) === 1, do: [member], else: []
       end)
 
-    {:ok, Enum.join(members, ","), rest}
+    value = members |> Enum.drop_while(&(&1 == "")) |> Enum.intersperse(separator)
+    {:ok, IO.iodata_to_binary(value), rest}
   end
 
   defp cast_var_length(prefix_size, bytes) do
@@ -360,6 +540,9 @@ defmodule Capstan.Casting.Types do
   # ---- temporals (meta-driven fractional precision) -------------------------------
 
   # DATE: 3-byte little-endian bit pack `day | month<<5 | year<<9`.
+  defp cast_date(0, rest), do: {:ok, :zero_date, rest}
+  defp cast_date(raw, _rest) when raw < 512, do: unsupported({:invalid_date, :invalid_date})
+
   defp cast_date(raw, rest) do
     day = raw &&& 0x1F
     month = raw >>> 5 &&& 0x0F
@@ -376,19 +559,18 @@ defmodule Capstan.Casting.Types do
     <<int_part::40-big, rest::binary>> = bytes
     {microsecond, rest} = read_fractional(fsp, rest)
     ymdhms = int_part - 0x8000_00_00_00
-    hms = ymdhms &&& 0x1FFFF
-    ymd = ymdhms >>> 17
-    ym = ymd >>> 5
+    build_datetime(ymdhms, microsecond, fsp, rest)
+  end
 
-    case NaiveDateTime.new(
-           div(ym, 13),
-           rem(ym, 13),
-           ymd &&& 0x1F,
-           hms >>> 12,
-           hms >>> 6 &&& 0x3F,
-           hms &&& 0x3F,
-           {microsecond, fsp}
-         ) do
+  defp build_datetime(0, 0, _fsp, rest), do: {:ok, :zero_datetime, rest}
+
+  defp build_datetime(ymdhms, _microsecond, _fsp, _rest) when ymdhms < 13 * (1 <<< 22),
+    do: unsupported({:invalid_datetime, :invalid_date})
+
+  defp build_datetime(ymdhms, microsecond, fsp, rest) do
+    {year, month, day, hour, minute, second} = datetime_parts(ymdhms)
+
+    case NaiveDateTime.new(year, month, day, hour, minute, second, {microsecond, fsp}) do
       {:ok, ndt} ->
         {:ok, ndt, rest}
 
@@ -398,6 +580,12 @@ defmodule Capstan.Casting.Types do
   end
 
   # TIMESTAMP2: 4-byte big-endian Unix seconds (UTC) + fsp-driven fractional bytes.
+  # MySQL reserves seconds = 0 for its zero timestamp, independent of the fraction.
+  defp cast_timestamp(fsp, <<0::32, bytes::binary>>) do
+    {_microsecond, rest} = read_fractional(fsp, bytes)
+    {:ok, :zero_datetime, rest}
+  end
+
   defp cast_timestamp(fsp, bytes) do
     <<seconds::32-big, rest::binary>> = bytes
     {microsecond, rest} = read_fractional(fsp, rest)
@@ -434,6 +622,13 @@ defmodule Capstan.Casting.Types do
     end
   end
 
+  defp datetime_parts(ymdhms) do
+    hms = ymdhms &&& 0x1FFFF
+    ymd = ymdhms >>> 17
+    ym = ymd >>> 5
+    {div(ym, 13), rem(ym, 13), ymd &&& 0x1F, hms >>> 12, hms >>> 6 &&& 0x3F, hms &&& 0x3F}
+  end
+
   # Fractional-second bytes per fsp: 0 → none, 1/2 → 1 byte (×10000), 3/4 → 2 bytes
   # (×100), 5/6 → 3 bytes (×1). Returns microseconds and the remaining bytes.
   defp read_fractional(0, bytes), do: {0, bytes}
@@ -455,6 +650,9 @@ defmodule Capstan.Casting.Types do
 
     try do
       {:ok, json_doc(doc), rest}
+    rescue
+      _exception in [ArgumentError, FunctionClauseError, MatchError] ->
+        unsupported(:invalid_json)
     catch
       {:json_unsupported, detail} -> {:error, {:unsupported_column_type, detail}}
     end
@@ -462,7 +660,6 @@ defmodule Capstan.Casting.Types do
 
   # Top level: a 1-byte type tag followed by the value's own binary.
   defp json_doc(<<type, payload::binary>>), do: json_value(type, payload)
-  defp json_doc(<<>>), do: nil
 
   defp json_value(0x00, data), do: json_object(data, 2)
   defp json_value(0x01, data), do: json_object(data, 4)
@@ -477,9 +674,90 @@ defmodule Capstan.Casting.Types do
   defp json_value(0x0A, <<v::64-little-unsigned, _::binary>>), do: v
   defp json_value(0x0B, <<v::float-little-size(64), _::binary>>), do: v
   defp json_value(0x0C, data), do: json_string(data)
-  # Opaque (0x0F) embeds a typed MySQL value (DECIMAL, temporal, ...) whose mis-decode
-  # would be silently wrong. C1 defers it and fails closed.
+
+  defp json_value(0x0F, <<type, data::binary>>) do
+    {length, rest} = json_varint(data, 0, 0)
+    <<value::binary-size(^length), _::binary>> = rest
+    json_opaque(type, value)
+  end
+
   defp json_value(type, _data), do: throw({:json_unsupported, %{reason: {:json_type, type}}})
+
+  # Reproduce MySQL's JSON document projection, the JSON text that MyXQL passes to
+  # Jason. Opaque decimals are JSON numbers, temporal values are formatted strings,
+  # and most other embedded types carry their bytes in a labeled Base64 string.
+  defp json_opaque(@type_newdecimal, <<precision, scale, digits::binary>>)
+       when precision in 1..65 and scale <= precision do
+    {:ok, decimal, <<>>} = cast_decimal(precision, scale, digits)
+
+    if scale == 0, do: Decimal.to_integer(decimal), else: json_float(decimal)
+  end
+
+  defp json_opaque(@type_date, <<packed::64-little-signed>>) do
+    {year, month, day, _hour, _minute, _second} = datetime_parts(abs(packed) >>> 24)
+    json_date(year, month, day)
+  end
+
+  # The embedded SQL types are TIME, DATETIME and TIMESTAMP, without the binlog's
+  # wire-type suffix 2. Each uses an eight-byte packed MYSQL_TIME.
+  defp json_opaque(11, <<packed::64-little-signed>>) do
+    magnitude = abs(packed)
+    hms = magnitude >>> 24
+    sign = if packed < 0, do: "-", else: ""
+    sign <> json_clock(hms >>> 12, hms >>> 6 &&& 0x3F, hms &&& 0x3F, magnitude &&& 0xFFFFFF)
+  end
+
+  defp json_opaque(type, <<packed::64-little-signed>>) when type in [7, 12] do
+    magnitude = abs(packed)
+    {year, month, day, hour, minute, second} = datetime_parts(magnitude >>> 24)
+    json_date(year, month, day) <> " " <> json_clock(hour, minute, second, magnitude &&& 0xFFFFFF)
+  end
+
+  defp json_opaque(type, _value) when type in [@type_newdecimal, @type_date, 7, 11, 12],
+    do: throw({:json_unsupported, %{reason: :invalid_json_opaque}})
+
+  defp json_opaque(@type_var_string, value), do: value
+
+  defp json_opaque(type, value) do
+    encoded = Base.encode64(value)
+    line_bytes = 76
+    remainder = rem(byte_size(encoded), line_bytes)
+    lines = for <<line::binary-size(^line_bytes) <- encoded>>, do: line
+    tail = binary_part(encoded, byte_size(encoded) - remainder, remainder)
+    lines = if remainder == 0, do: lines, else: lines ++ [tail]
+    "base64:type#{type}:" <> Enum.join(lines, "\n")
+  end
+
+  defp json_date(year, month, day),
+    do: "#{pad_number(year, 4)}-#{pad_number(month, 2)}-#{pad_number(day, 2)}"
+
+  defp json_clock(hour, minute, second, fraction),
+    do:
+      "#{pad_number(hour, 2)}:#{pad_number(minute, 2)}:#{pad_number(second, 2)}." <>
+        pad_number(fraction, 6)
+
+  defp pad_number(number, width),
+    do: number |> Integer.to_string() |> String.pad_leading(width, "0")
+
+  # MySQL renders its native JSON doubles with round-tripping decimal text. Exact
+  # SQL DECIMALs can carry more digits. Keep Jason's public number shapes while
+  # refusing an exact number that would lose digits in the float round-trip.
+  defp json_numbers(%Decimal{} = decimal), do: json_float(decimal)
+  defp json_numbers(list) when is_list(list), do: Enum.map(list, &json_numbers/1)
+
+  defp json_numbers(map) when is_map(map),
+    do: Map.new(map, fn {key, value} -> {key, json_numbers(value)} end)
+
+  defp json_numbers(value), do: value
+
+  defp json_float(decimal) do
+    with {float, ""} <- Float.parse(Decimal.to_string(decimal, :scientific)),
+         true <- Decimal.equal?(decimal, Decimal.from_float(float)) do
+      float
+    else
+      _ -> throw({:json_unsupported, %{reason: :json_number_out_of_range}})
+    end
+  end
 
   defp json_literal(0), do: nil
   defp json_literal(1), do: true
@@ -553,4 +831,6 @@ defmodule Capstan.Casting.Types do
 
   defp meta_detail(type, index, reason),
     do: %{wire_type: type, column_index: index, reason: reason}
+
+  defp unsupported(reason), do: {:error, {:unsupported_column_type, %{reason: reason}}}
 end

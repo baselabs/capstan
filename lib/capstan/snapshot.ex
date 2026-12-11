@@ -95,7 +95,7 @@ defmodule Capstan.Snapshot do
   @type result ::
           :complete
           | {:snapshot, State.t(), readers(), String.t()}
-          | {:error, atom()}
+          | {:error, ChunkReader.error()}
 
   ## ---------------------------------------------------------------------------
   ## public config validation

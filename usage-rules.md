@@ -39,7 +39,7 @@ Capstan.start_link(
 )
 ```
 
-- Returns `{:ok, supervisor_pid}`, or `{:error, reason}` where `reason` is a value-free atom.
+- Returns `{:ok, supervisor_pid}` or `{:error, reason}` with a value-free reason.
   A bad substrate or config is refused **before** any socket opens. An option key outside
   the documented surface — a misspelled key (`stream_timeout:` for `stream_timeout_ms:`) at
   the top level, in `connection:`, in `snapshot:`, or in a store block — is refused
@@ -111,7 +111,8 @@ is simply resumed from:
 `:sink_missing_handle_schema_change`, `:checkpoint_store_required`. In snapshot mode
 also: `:sink_missing_handle_snapshot`, `:snapshot_table_not_captured`, and `:config_invalid` for a
 mis-shaped `snapshot:` block or a `tables: :all` snapshot set with a concrete capture list (see
-Initial snapshot). No row value,
+Initial snapshot). An unsupported snapshot column type returns `{:unsupported_column_type, detail}`.
+No row value,
 column value, or password ever appears in an error, log line, or telemetry payload (Rule 1).
 
 ## The `Capstan.Sink` behaviour
@@ -214,15 +215,11 @@ marquee proves it live on an append-only ledger). An `handle_transaction/1` that
 `{:ok, position}` without having durably persisted that position breaks the mode's
 contract silently — the durability is YOURS to provide.
 
-### Column-type breadth (C4a)
+### Column values
 
-`SET` columns decode to MySQL's text form — the selected members comma-joined (`"a,c"`;
-an empty set is `""`). `GEOMETRY` (and its typed aliases: `POINT`, `LINESTRING`,
-`POLYGON`, the MULTI_* and `GEOMETRYCOLLECTION` family) deliver the column's **raw
-spatial binary** — the 4-byte SRID prefix plus WKB — verbatim; interpretation (WKT,
-parsers) is the sink's. A SET bitmap naming a member the schema does not declare is a
-metadata desync and halts `{:unsupported_column_type, reason: :set_member_out_of_range}`;
-pre-5.6 temporals remain refused (a supported 8.0+ source never emits them).
+Use the column value types described in `Capstan.Change` in both sink callbacks. A type
+outside the supported MySQL row formats or a value that cannot be decoded halts with
+`{:unsupported_column_type, detail}`.
 
 **Memory shape.** A transaction is buffered whole in pipeline memory between assembly and
 delivery, so peak memory scales with the source's largest single transaction; in snapshot mode
@@ -289,6 +286,8 @@ FTWRL. The preflight (`scripts/capstan-preflight.sql`) checks it.
   row, `old_record` = `nil`) — a bounded, fully-materialized chunk, NOT the lazy `Enumerable.t()` of
   `handle_transaction/1`. `Capstan.Snapshot.Meta` carries only value-free structural identity
   (`schema`/`table`/`chunk_seq`/`g`/`final_chunk?`).
+- Consume the typed column values described in `Capstan.Change` the same way in both
+  callbacks. For example, use an integer primary key directly in `handle_snapshot/2`.
 - **Apply each chunk row as an UPSERT keyed on its primary key.** This is a HARD precondition: a
   snapshot row may be superseded by a later streamed change, and the bounded crash-window re-emit
   relies on upsert-by-PK to converge. Return `{:error, term()}` to halt fail-closed.
@@ -446,6 +445,7 @@ with it).
 - `:snapshot_chunk_read_failed` / `:snapshot_query_connect_failed` /
   `:snapshot_bootstrap_gtid_read_failed` — a chunk read, query-connect, or `P0` read fault beyond
   the budget.
+- `{:unsupported_column_type, detail}` — the snapshot cannot decode a column type or value.
 - `:snapshot_state_read_failed` / `:snapshot_state_write_failed` — a `SnapshotStore` fault (budgeted,
   then halts).
 - `:snapshot_coordinator_down` — the snapshot coordinator died silently (a stranded backfill is a

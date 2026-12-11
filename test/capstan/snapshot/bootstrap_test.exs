@@ -554,7 +554,7 @@ defmodule Capstan.Snapshot.BootstrapTest do
       assert_receive {:snapshot, table, records}, 20_000
       assert table == marquee_table()
       delivered = MapSet.new(records, & &1["id"])
-      assert MapSet.subset?(MapSet.new(~w(1 2 3 4 5)), delivered)
+      assert MapSet.subset?(MapSet.new(1..5), delivered)
     end
   end
 

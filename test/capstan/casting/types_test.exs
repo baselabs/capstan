@@ -1,7 +1,7 @@
 defmodule Capstan.Casting.TypesTest do
   use ExUnit.Case, async: true
 
-  alias Capstan.Binlog.{Decoder, Event}
+  alias Capstan.Binlog.{Decoder, Event, Rows}
   alias Capstan.Casting.Types
 
   @fixtures_root Path.join([__DIR__, "..", "..", "fixtures", "binlog"])
@@ -22,6 +22,81 @@ defmodule Capstan.Casting.TypesTest do
     {:ok, {:write_rows, _tid, _present, raw}} = decode_fixture(scenario, filename)
     <<_null::binary-size(^null_bytes), values::binary>> = raw
     values
+  end
+
+  for version <- [80, 84] do
+    @scenario "typed_values_#{version}"
+
+    test "MySQL #{version} counts FLOAT, DOUBLE and YEAR in signedness, and skips BIT" do
+      table = table_map(@scenario, "07-table_map.bin")
+      {:ok, event} = decode_fixture(@scenario, "08-write_rows.bin")
+
+      assert table.signedness == <<0x6D, 0x00>>
+
+      case Rows.decode(event, table) do
+        {:ok, {:insert, [record]}} ->
+          assert Enum.all?(~w(b e i), &(record[&1] === -1)), "signed TINYINT lost its sign"
+          assert Enum.all?(~w(a c g), &(record[&1] === 255)), "unsigned TINYINT gained a sign"
+          unless record["f"] === 0.10000000149011612, do: flunk("FLOAT mismatch")
+          unless record["d"] === 5.25, do: flunk("DOUBLE mismatch")
+          unless record["y"] === 2155, do: flunk("YEAR mismatch")
+          unless record["bits"] === <<257::9>>, do: flunk("BIT width or value mismatch")
+          unless record["z"] === :zero_date, do: flunk("zero DATE mismatch")
+          unless record["dt"] === :zero_datetime, do: flunk("zero DATETIME mismatch")
+          unless record["ts"] === :zero_datetime, do: flunk("zero TIMESTAMP mismatch")
+
+          opaque = [
+            42.125,
+            "2026-05-08",
+            "2026-05-08 09:10:11.123000",
+            "-25:30:45.123400",
+            "base64:type15:AP8="
+          ]
+
+          unless record["j"] === opaque, do: flunk("opaque JSON projection mismatch")
+
+        {:error, {reason, _safe_detail}} ->
+          flunk("live row decoding halted: #{reason}")
+      end
+    end
+
+    test "MySQL #{version} refuses the captured partly zero DATE" do
+      table = table_map(@scenario, "12-table_map.bin")
+      {:ok, event} = decode_fixture(@scenario, "13-update_rows.bin")
+
+      assert match?(
+               {:error, {:unsupported_column_type, %{reason: {:invalid_date, :invalid_date}}}},
+               Rows.decode(event, table)
+             ),
+             "partly zero DATE was accepted"
+    end
+  end
+
+  test "TIMESTAMP zero seconds with a zero fraction is the zero datetime" do
+    result = Types.cast({:timestamp, 6}, true, [], <<0::56, 0xAA>>)
+    assert match?({:ok, :zero_datetime, <<0xAA>>}, result), "zero TIMESTAMP mismatch"
+  end
+
+  test "partly zero dates are refused even when Elixir accepts the year" do
+    cases = [
+      {:date, <<33::24-little>>},
+      {{:datetime, 0}, <<0x8000_00_00_00 + 33 * 131_072::40-big>>}
+    ]
+
+    for {type, value} <- cases do
+      assert match?({:error, {:unsupported_column_type, _}}, Types.cast(type, true, [], value)),
+             "partly zero temporal value was accepted"
+    end
+  end
+
+  test "JSON text refuses a number that cannot round-trip as a Jason float" do
+    result = Types.cast_text(:json, "[0.123456789012345678901]")
+
+    assert match?(
+             {:error, {:unsupported_column_type, %{reason: :json_number_out_of_range}}},
+             result
+           ),
+           "JSON accepted a number that loses digits"
   end
 
   describe "parse_col_meta/2 — per-column meta widths from real TABLE_MAPs" do
@@ -91,16 +166,16 @@ defmodule Capstan.Casting.TypesTest do
 
   describe "parse_col_meta/2 — fail closed on unenumerated types (no 1-byte guess)" do
     test "an unsupported type byte is refused, reporting its column position" do
-      # 4 = MYSQL_TYPE_FLOAT — a real type whose meta width C1 does not enumerate.
-      assert {:error, {:unsupported_column_type, detail}} = Types.parse_col_meta([4], <<0x04>>)
-      assert detail.wire_type == 4
+      # The legacy DECIMAL format is not emitted for modern MySQL DECIMAL columns.
+      assert {:error, {:unsupported_column_type, detail}} = Types.parse_col_meta([0], <<>>)
+      assert detail.wire_type == 0
       assert detail.column_index == 0
     end
 
     test "the refusal points at the offending column even after supported ones" do
-      # LONG (0 meta) then DOUBLE (5, unsupported): the failure is column 1, not 0.
-      assert {:error, {:unsupported_column_type, %{wire_type: 5, column_index: 1}}} =
-               Types.parse_col_meta([3, 5], <<0x08>>)
+      # LONG (0 meta) then the protocol-only MYSQL_TYPE_NULL.
+      assert {:error, {:unsupported_column_type, %{wire_type: 6, column_index: 1}}} =
+               Types.parse_col_meta([3, 6], <<>>)
     end
   end
 
