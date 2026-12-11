@@ -543,19 +543,23 @@ defmodule Capstan.Snapshot.CoordinatorTest do
           {"case-variant table", :drop_table, [{"S", "T"}]},
           {"ambiguous identifier casing", :drop_table, [{"s", "Ṫ"}]}
         ] do
+      {schema, table} =
+        case objects do
+          [first | _] -> first
+          :unknown -> {nil, nil}
+        end
+
       test "#{description} halts before forwarding drift to the sink" do
         attach_telemetry([[:capstan, :snapshot, :halt]])
         coord = gate_coordinator(10)
         ref = Process.monitor(coord)
-        objects = unquote(Macro.escape(objects))
-        {schema, table} = if is_list(objects), do: hd(objects), else: {nil, nil}
 
         sc = %SchemaChange{
-          schema: schema,
-          table: table,
+          schema: unquote(schema),
+          table: unquote(table),
           kind: unquote(kind),
           gtid: "#{@uuid}:200",
-          objects: objects
+          objects: unquote(Macro.escape(objects))
         }
 
         assert Coordinator.handle_schema_change(sc, pos()) == {:error, :snapshot_schema_drifted}

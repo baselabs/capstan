@@ -25,6 +25,8 @@
 # @@aurora_version, enhanced binlog) — those stay documented in ADR-0013 until a real
 # cluster run.
 
+# Skip the image's time-zone and database seeds so each node starts without a
+# separate GTID history. The marquees create their schemas on the active writer.
 services:
   writer:
     image: mysql:8.0
@@ -39,7 +41,7 @@ services:
       - --default-authentication-plugin=mysql_native_password
     environment:
       MYSQL_ROOT_PASSWORD: probe
-      MYSQL_DATABASE: probe_db
+      MYSQL_INITDB_SKIP_TZINFO: "1"
     volumes:
       - ./init:/docker-entrypoint-initdb.d:ro
       - writer-data:/var/lib/mysql
@@ -67,7 +69,7 @@ services:
       - --default-authentication-plugin=mysql_native_password
     environment:
       MYSQL_ROOT_PASSWORD: probe
-      MYSQL_DATABASE: probe_db
+      MYSQL_INITDB_SKIP_TZINFO: "1"
     volumes:
       - ./init:/docker-entrypoint-initdb.d:ro
       - promotable-data:/var/lib/mysql
@@ -95,7 +97,7 @@ services:
       - --default-authentication-plugin=mysql_native_password
     environment:
       MYSQL_ROOT_PASSWORD: probe
-      MYSQL_DATABASE: probe_db
+      MYSQL_INITDB_SKIP_TZINFO: "1"
     volumes:
       - ./init:/docker-entrypoint-initdb.d:ro
       - reader-data:/var/lib/mysql

@@ -16,8 +16,8 @@ defmodule Capstan.Integration.AuroraSimTest do
       checkpoint set gaining both UUIDs, and the cycle budget reset live-proven under
       `max_command_retries: 1` — two flips back-to-back would exhaust an unreset
       budget;
-    * a snapshot in progress across a failover halts `:snapshot_source_mismatch` and
-      completes on restart (the ADR-0005 property).
+    * severing the snapshot's query session after a persisted chunk halts the backfill;
+      a restart on the promoted writer resumes from that cursor (the ADR-0005 property).
 
   What it deliberately does NOT claim: Aurora engine behavior (the cluster parameter
   group's OFF semantics, `@@aurora_version`, enhanced binlog, volume-level binlog
@@ -35,7 +35,7 @@ defmodule Capstan.Integration.AuroraSimTest do
 
   alias Capstan.Gtid
   alias Capstan.MysqlCase
-  alias Capstan.MysqlCase.{DurableStore, Sink}
+  alias Capstan.MysqlCase.{DurableSnapshotStore, DurableStore, Sink, SnapshotSink}
 
   @moduletag :aurora_sim
   @moduletag timeout: 600_000
@@ -78,6 +78,14 @@ defmodule Capstan.Integration.AuroraSimTest do
     assert [["1", "1"]] = query!(promotable, "SELECT @@global.super_read_only, @@global.log_bin")
     assert [["1", "0"]] = query!(reader, "SELECT @@global.super_read_only, @@global.log_bin")
     assert :ok = Capstan.Config.check_preconditions(writer)
+
+    # Each node provisions its own accounts. A promotable node with local GTIDs
+    # would replay that provisioning on snapshot resume after the first failover.
+    writer_gtids = writer |> MysqlCase.read_gtid_executed!() |> Gtid.parse()
+    promotable_gtids = promotable |> MysqlCase.read_gtid_executed!() |> Gtid.parse()
+
+    assert Gtid.subset?(promotable_gtids, writer_gtids),
+           "promotable node has GTIDs absent from the writer before replication starts"
 
     # Wire the GTID replica chain (idempotent): promotable and reader follow the writer.
     for follower <- [promotable, reader] do
@@ -257,10 +265,10 @@ defmodule Capstan.Integration.AuroraSimTest do
     MysqlCase.run!(plant, "INSERT INTO #{schema}.snap (id, v) VALUES #{Enum.join(rows, ", ")}")
 
     ledger = MysqlCase.new_ledger()
-    snap_table = MysqlCase.DurableSnapshotStore.new_table()
+    snap_table = DurableSnapshotStore.new_table()
     gtid_table = DurableStore.new_table()
 
-    MysqlCase.SnapshotSink.configure(%{
+    SnapshotSink.configure(%{
       pid: self(),
       ledger: ledger,
       pk_columns: ["id"],
@@ -268,23 +276,19 @@ defmodule Capstan.Integration.AuroraSimTest do
       value_column: "v"
     })
 
-    snapshot_events = MysqlCase.attach_snapshot_telemetry(self())
-    on_exit(fn -> :telemetry.detach(snapshot_events) end)
+    on_exit(&SnapshotSink.clear/0)
 
     start_pipeline = fn ->
       {:ok, sup} =
         Capstan.start_link(
           connection: endpoint_conn(sim, "capstan_sha2", "capstan_sha2_pw"),
           server_id: MysqlCase.unique_server_id(),
-          sink: MysqlCase.SnapshotSink,
+          sink: SnapshotSink,
           checkpoint_store: [module: DurableStore, options: [table: gtid_table, key: :sim_snap]],
           tables: [{schema, "snap"}],
           snapshot: [
             tables: [{schema, "snap"}],
-            store: [
-              module: MysqlCase.DurableSnapshotStore,
-              options: [table: snap_table, key: :sim_snap]
-            ],
+            store: [module: DurableSnapshotStore, options: [table: snap_table, key: :sim_snap]],
             chunk_size: 1
           ],
           max_command_retries: 1
@@ -308,60 +312,128 @@ defmodule Capstan.Integration.AuroraSimTest do
         promote!(sim, promotable_sock, writer_sock, :writer)
       end
 
+      MysqlCase.drop_schema!(writer_sock, schema)
       MysqlCase.close!(writer_sock)
       MysqlCase.close!(promotable_sock)
     end)
 
-    sup = start_pipeline.()
+    with_snapshot_events(5, fn attempt ->
+      sup = start_pipeline.()
+      assert_receive {^attempt, :paused, coordinator}, 30_000
 
-    # Several chunks in, the backfill is demonstrably live; flip INTO it.
-    for seq <- 1..5 do
-      assert_receive {:snapshot_chunk, ^schema, "snap", ^seq, _final?}, 30_000
-    end
-
-    promote!(sim, writer, promotable, :promotable)
-
-    # OBSERVED across the sim's first runs: severing the endpoint mid-backfill lands in
-    # ONE of two library-documented shapes, both correct — (a) the chunk retries ride out
-    # the promotion and the backfill COMPLETES in place, or (b) the coordinator's
-    # budgeted chunk-read faults halt the snapshot (a budget-shaped reason, not the
-    # identity mismatch: both severed connections reconnect to the SAME promoted writer,
-    # so :snapshot_source_mismatch does not fire) and a RESTART resumes from the durable
-    # cursors. Either way the end state is the ADR-0005 property: 200 keys, gap-free,
-    # no duplicate beyond the bounded in-flight-chunk re-emit.
-    outcome =
-      receive do
-        {:snapshot_event, :completed, %{}, %{}} -> :completed_in_place
+      try do
+        promote!(sim, writer, promotable, :promotable)
       after
-        240_000 ->
-          receive do
-            {:snapshot_event, :halt, _m, %{reason: reason}} -> {:halted, reason}
-          after
-            120_000 -> flunk("neither completion nor halt across the failover")
-          end
+        send(coordinator, {attempt, :resume})
       end
 
-    IO.puts("[aurora-sim-receipt] snapshot across failover: #{inspect(outcome)}")
+      outcome = await_snapshot_outcome(attempt, "after the endpoint flipped")
+      assert outcome == {:halted, :snapshot, :snapshot_chunk_read_failed}
+      IO.puts("[aurora-sim-receipt] snapshot across failover: #{inspect(outcome)}")
+      MysqlCase.stop_pipeline(sup)
+    end)
 
-    case outcome do
-      {:halted, _reason} ->
-        MysqlCase.stop_pipeline(sup)
-        _sup2 = start_pipeline.()
+    assert %{status: :snapshotting, tables: tables} =
+             DurableSnapshotStore.current(snap_table, :sim_snap)
 
-        # Only the halted-and-restarted shape owes a completion: the receive above
-        # consumed the ONE completed event the coordinator ever emits, so awaiting
-        # another after :completed_in_place can only time out.
-        assert_receive {:snapshot_event, :completed, %{}, %{}}, 600_000
+    assert %{pk_cursor: 5, done?: false} = Map.fetch!(tables, {schema, "snap"})
 
-      :completed_in_place ->
-        :ok
+    # Change a key ahead of the persisted cursor while the pipeline is down. The
+    # restarted stream must process this GTID before the snapshot can deliver that row.
+    endpoint = connect_node!(sim, :endpoint_port)
+
+    try do
+      [[promoted_uuid]] = query!(promotable, "SELECT @@server_uuid")
+      assert [[^promoted_uuid]] = query!(endpoint, "SELECT @@server_uuid")
+      run!(endpoint, "UPDATE #{schema}.snap SET v = 201 WHERE id = 200")
+    after
+      MysqlCase.close!(endpoint)
     end
 
-    ids = ledger |> MysqlCase.ledger_dump() |> Enum.map(fn {{^schema, "snap", pk}, _} -> pk end)
-    assert Enum.uniq(ids) |> length() == 200
-    assert length(ids) in 200..201
+    with_snapshot_events(nil, fn attempt ->
+      _sup = start_pipeline.()
+      assert await_snapshot_outcome(attempt, "after restart on the promoted writer") == :completed
+      IO.puts("[aurora-sim-receipt] snapshot completed after restart")
+    end)
 
-    MysqlCase.drop_schema!(promotable, schema)
+    assert %{status: :complete} = DurableSnapshotStore.current(snap_table, :sim_snap)
+
+    delivered =
+      Enum.map(MysqlCase.ledger_dump(ledger), fn {{^schema, "snap", pk}, %{value: value}} ->
+        {pk, value}
+      end)
+
+    expected = Enum.map(1..199, &{&1, Integer.to_string(&1)}) ++ [{200, "201"}]
+    assert Enum.sort(delivered) == expected
+  end
+
+  # Use a fresh telemetry handler for each pipeline, so a halt from the old run
+  # cannot be mistaken for a restart failure. Include halts from all three workers.
+  defp with_snapshot_events(pause_at, run) do
+    attempt = make_ref()
+    handler = {__MODULE__, attempt}
+
+    :ok =
+      :telemetry.attach_many(
+        handler,
+        [
+          [:capstan, :snapshot, :chunk_completed],
+          [:capstan, :snapshot, :completed],
+          [:capstan, :snapshot, :halt],
+          [:capstan, :assembler, :halt],
+          [:capstan, :connection, :halt]
+        ],
+        &__MODULE__.forward_snapshot_event/4,
+        {self(), attempt, pause_at}
+      )
+
+    try do
+      run.(attempt)
+    after
+      :telemetry.detach(handler)
+    end
+  end
+
+  # Telemetry runs in the emitting process. At :chunk_completed the cursor is
+  # durable, the read lock is released, and the next query has not been issued.
+  @doc false
+  def forward_snapshot_event(
+        [:capstan, :snapshot, :chunk_completed],
+        %{chunk_seq: seq},
+        _metadata,
+        {test, attempt, seq}
+      ) do
+    send(test, {attempt, :paused, self()})
+
+    receive do
+      {^attempt, :resume} -> :ok
+    after
+      180_000 -> send(test, {attempt, :pause_expired})
+    end
+  end
+
+  def forward_snapshot_event([:capstan, :snapshot, :completed], _, _, {test, attempt, _}) do
+    send(test, {attempt, :completed})
+  end
+
+  # The connection exits with this secondary reason after the assembler stops.
+  def forward_snapshot_event([:capstan, :connection, :halt], _, %{reason: :receiver_down}, _),
+    do: :ok
+
+  def forward_snapshot_event([:capstan, kind, :halt], _, %{reason: reason}, {test, attempt, _}) do
+    send(test, {attempt, :halted, kind, reason})
+  end
+
+  def forward_snapshot_event(_, _, _, _), do: :ok
+
+  defp await_snapshot_outcome(attempt, phase) do
+    receive do
+      {^attempt, :completed} -> :completed
+      {^attempt, :halted, component, reason} -> {:halted, component, reason}
+      {^attempt, :pause_expired} -> flunk("snapshot pause expired #{phase}")
+    after
+      60_000 -> flunk("snapshot neither completed nor reported a halt #{phase}")
+    end
   end
 
   ## ---------------------------------------------------------------------------
