@@ -6,6 +6,12 @@ All notable changes to capstan are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The Hex publish workflow creates the annotated source tag and GitHub release with verified
+  package and documentation archives. A recovery dispatch can finish a release from its retained
+  Hex read-back.
+
 ## [2.0.0] - 2026-12-11
 
 Two contract changes make this a major release; [Upgrading to 2.0](documentation/how-to/upgrade-to-2-0.md)

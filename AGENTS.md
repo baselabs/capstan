@@ -155,6 +155,10 @@ starts it as a runner container; `CONTRIBUTING.md` describes providing it.
 
 ## CI/CD and releases
 
-Releases, deployments, and publications are done by the organization's infrastructure session.
-The project lands on its default branch through the landing tool, by full commit SHA, and stops
-there. The organization's CI requirements for every product govern releases.
+Capstan owns its releases. Land the release commit through the landing tool, then dispatch
+[publish.yml](.github/workflows/publish.yml) from the default branch with that full SHA. The run
+publishes to Hex, verifies the registry read-back, and creates the annotated tag and GitHub release
+with the verified assets.
+
+To finish a release after a successful Hex read-back, dispatch the same workflow with the release
+commit and the prior run ID in `publish_run` while its `release-assets` artifact is retained.
