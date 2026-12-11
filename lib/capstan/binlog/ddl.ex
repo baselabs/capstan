@@ -133,9 +133,8 @@ defmodule Capstan.Binlog.Ddl do
   defp create_shape(_shape, _db), do: :unknown
 
   defp like_source(tokens, db) do
-    with {:ok, source, []} <- object(tokens, db) do
-      {:ok, [source]}
-    else
+    case object(tokens, db) do
+      {:ok, source, []} -> {:ok, [source]}
       _ -> :unknown
     end
   end
@@ -154,9 +153,8 @@ defmodule Capstan.Binlog.Ddl do
   defp drop_suffix?(_), do: false
 
   defp truncate(tokens, db) do
-    with {:ok, target, []} <- object(tokens, db) do
-      {:truncate, nil, [target], [:remove]}
-    else
+    case object(tokens, db) do
+      {:ok, target, []} -> {:truncate, nil, [target], [:remove]}
       _ -> :unknown
     end
   end
@@ -290,9 +288,8 @@ defmodule Capstan.Binlog.Ddl do
         _ -> rest
       end
 
-    with {:ok, target, []} <- object(rest, db) do
-      {:ok, :rename_table, [target], [:move]}
-    else
+    case object(rest, db) do
+      {:ok, target, []} -> {:ok, :rename_table, [target], [:move]}
       _ -> :unknown
     end
   end

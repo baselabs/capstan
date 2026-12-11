@@ -25,17 +25,18 @@ defmodule Capstan.Binlog.DdlLexer do
       context = %{mode: mode, version: version_number(version), depth: 0}
 
       case scan(sql, context, :end, []) do
-        {:ok, tokens, ""} ->
-          tokens = Enum.reverse(tokens)
-          tokens = if List.last(tokens) == :semicolon, do: Enum.drop(tokens, -1), else: tokens
-          if :semicolon in tokens, do: :unknown, else: {:ok, tokens}
-
-        :unknown ->
-          :unknown
+        {:ok, tokens, ""} -> statement_tokens(Enum.reverse(tokens))
+        :unknown -> :unknown
       end
     else
       :unknown
     end
+  end
+
+  # One statement only: a trailing semicolon is dropped, an inner one is refused.
+  defp statement_tokens(tokens) do
+    tokens = if List.last(tokens) == :semicolon, do: Enum.drop(tokens, -1), else: tokens
+    if :semicolon in tokens, do: :unknown, else: {:ok, tokens}
   end
 
   # QUERY bytes use character_set_client. In other multibyte encodings an
@@ -175,18 +176,17 @@ defmodule Capstan.Binlog.DdlLexer do
     case :binary.match(body, ["/*", "*/"]) do
       {offset, 2} ->
         <<_::binary-size(offset), marker::binary-size(2), rest::binary>> = body
-
-        case marker do
-          "*/" ->
-            {:ok, acc, rest}
-
-          "/*" ->
-            with {:ok, rest} <- skip_comment(rest), do: skip_inactive(rest, acc)
-        end
+        skip_inactive_marker(marker, rest, acc)
 
       :nomatch ->
         :unknown
     end
+  end
+
+  defp skip_inactive_marker("*/", rest, acc), do: {:ok, acc, rest}
+
+  defp skip_inactive_marker("/*", rest, acc) do
+    with {:ok, rest} <- skip_comment(rest), do: skip_inactive(rest, acc)
   end
 
   defp identifier(rest, quote, ctx, stop, acc) do
