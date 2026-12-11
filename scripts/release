@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""Publish Capstan to Hex and finish its GitHub release as an organization admin."""
+
+import argparse
+import base64
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+from urllib.error import URLError
+from urllib.parse import quote
+from urllib.request import urlopen
+import zipfile
+
+
+REPOSITORY = "baselabs/capstan"
+API = f"repos/{REPOSITORY}"
+BRANCH = "main"
+WORKFLOW = f"{API}/actions/workflows/publish.yml"
+RUN_NAME = "Publish Capstan at "
+SHA = r"[0-9a-f]{40}"
+VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
+
+
+class Refused(Exception):
+    pass
+
+
+class DispatchUnknown(Refused):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Refused(message)
+
+
+def gh(args, operation, *, data=None, timeout=60, stdout=subprocess.PIPE, missing=False):
+    try:
+        result = subprocess.run(
+            ["gh", *args], input=data, stdout=stdout, stderr=subprocess.PIPE,
+            text=True, timeout=timeout, check=False,
+        )
+    except FileNotFoundError:
+        raise Refused("GitHub CLI (gh) is missing. Install gh and sign in to github.com") from None
+    except subprocess.TimeoutExpired:
+        raise Refused(f"GitHub timed out while trying to {operation}") from None
+
+    # Report the HTTP status without printing response bodies or gh diagnostics.
+    status = re.search(r"\(HTTP ([1-5][0-9]{2})\)", result.stderr)
+    if missing and result.returncode and status and status[1] == "404":
+        return None
+    detail = f" (HTTP {status[1]})" if status else ""
+    require(result.returncode == 0, f"Could not {operation}{detail}")
+    return result.stdout
+
+
+def github(endpoint, *, method="GET", data=None, paginate=False, missing=False, dispatch=False):
+    argv = ["api", "--hostname", "github.com", "--method", method]
+    if paginate:
+        argv.extend(["--paginate", "--slurp"])
+    if data is not None:
+        argv.extend(["--input", "-"])
+    if dispatch:
+        # This API version returns the exact run ID in the dispatch response.
+        argv.extend(["-H", "X-GitHub-Api-Version: 2026-03-10"])
+    payload = gh([*argv, endpoint], f"{method} {endpoint}",
+                 data=json.dumps(data) if data is not None else None, missing=missing)
+    return json.loads(payload) if payload else None
+
+
+def admit_admin():
+    login = github("user")["login"]
+    membership = github(f"orgs/baselabs/memberships/{quote(login, safe='')}", missing=True)
+    require(membership and membership["state"] == "active" and membership["role"] == "admin",
+            "The authenticated GitHub account is not an active baselabs organization admin")
+
+
+def admit_commit(commit):
+    require(github(API)["default_branch"] == BRANCH, "The default branch is no longer main")
+    comparison = github(f"{API}/compare/{commit}...{BRANCH}?per_page=1", missing=True)
+    require(comparison and comparison["merge_base_commit"]["sha"] == commit,
+            f"{commit} is outside origin/{BRANCH} history")
+
+
+def git_file(commit, path):
+    document = github(f"{API}/contents/{path}?ref={commit}")
+    require(document["encoding"] == "base64", f"GitHub could not read {path} at {commit}")
+    return base64.b64decode(document["content"]).decode("utf-8")
+
+
+def dispatch_run(commit):
+    try:
+        response = github(f"{WORKFLOW}/dispatches", method="POST", dispatch=True, data={
+            "ref": BRANCH, "inputs": {"release_commit": commit},
+        })
+        run_id = response.get("workflow_run_id") if isinstance(response, dict) else None
+        require(type(run_id) is int and run_id > 0, "GitHub returned no publish run ID")
+    except (Refused, ValueError) as error:
+        raise DispatchUnknown(str(error)) from None
+    return run_id
+
+
+def watch_run(run_id):
+    print(f"Waiting for https://github.com/{REPOSITORY}/actions/runs/{run_id}", file=sys.stderr)
+    # Admission below reports the failed jobs from GitHub, even when watch exits nonzero.
+    subprocess.run(
+        ["gh", "run", "watch", str(run_id), "--repo", f"github.com/{REPOSITORY}",
+         "--exit-status", "--interval", "5"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=7200, check=False,
+    )
+
+
+def admit_run(run_id, commit):
+    endpoint = f"{API}/actions/runs/{run_id}"
+    run = github(endpoint)
+    workflow = github(WORKFLOW)
+    require(run["event"] == "workflow_dispatch" and run["workflow_id"] == workflow["id"]
+            and run["path"] == workflow["path"] == ".github/workflows/publish.yml"
+            and run["head_branch"] == BRANCH
+            and (run["head_repository"] or {}).get("full_name") == REPOSITORY,
+            f"Run {run_id} is outside the default-branch publish workflow")
+    require(run["status"] == "completed", f"Publish run {run_id} is still {run['status']}")
+    title = run["display_title"]
+    # Earlier runs recorded the input commit only in the read-back docs marker.
+    require(not title.startswith(RUN_NAME) or title == RUN_NAME + commit,
+            f"Publish run {run_id} was dispatched for a different commit")
+
+    pages = github(f"{endpoint}/jobs?filter=latest&per_page=100", paginate=True)
+    jobs = [job for page in pages for job in page["jobs"]]
+    for name in ("upload", "read-back"):
+        matches = [job["conclusion"] for job in jobs if job["name"] == name]
+        state = matches[0] if len(matches) == 1 else "missing or duplicated"
+        require(state == "success", f"Publish run {run_id} job {name} ended with {state}")
+
+    pages = github(f"{endpoint}/artifacts?per_page=100", paginate=True)
+    artifacts = [artifact for page in pages for artifact in page["artifacts"]
+                 if artifact["name"] == "release-assets" and not artifact["expired"]]
+    require(len(artifacts) == 1, f"Run {run_id} lacks a unique retained release-assets artifact")
+    return artifacts[0]
+
+
+def release_notes(changelog, version):
+    heading = re.compile(r"^ {0,3}##[ \t]+\[" + re.escape(version) + r"\](?:[ \t]|$)")
+    lines = []
+    fence = None
+    for line in changelog.splitlines():
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if marker:
+            delimiter, tail = marker.groups()
+            if fence is None:
+                fence = delimiter
+            elif delimiter.startswith(fence) and not tail.strip():
+                fence = None
+        elif fence is None and re.match(r"^ {0,3}#{1,2}(?:[ \t]|$)", line):
+            if lines:
+                break
+            if heading.match(line):
+                lines.append(line)
+            continue
+        if lines:
+            lines.append(line)
+    require(any(line.strip() for line in lines[1:]), f"CHANGELOG.md lacks notes for {version}")
+    return "\n".join(lines).strip() + "\n"
+
+
+def sha256(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def release_version(commit):
+    versions = re.findall(rf'(?m)^  @version "({VERSION})"$', git_file(commit, "mix.exs"))
+    require(len(versions) == 1, "The release commit must declare one Capstan version in mix.exs")
+    return versions[0]
+
+
+def verified_assets(work, artifact, version, commit, tag):
+    zipped = work / "release-assets.zip"
+    with zipped.open("wb") as handle:
+        gh(["api", "--hostname", "github.com", f"{API}/actions/artifacts/{artifact['id']}/zip"],
+           "download the retained release-assets artifact", stdout=handle, timeout=300)
+    require(artifact["digest"] == f"sha256:{sha256(zipped)}",
+            "The download differs from GitHub's release-assets digest")
+
+    package = f"capstan-{version}.tar"
+    docs = f"capstan-{version}-docs.tar.gz"
+    filenames = [package, docs, "SHA256SUMS"]
+    assets = work / "assets"
+    assets.mkdir()
+    with zipfile.ZipFile(zipped) as archive:
+        require(sorted(archive.namelist()) == sorted(filenames),
+                "Read-back must contain the package archive, docs archive, and SHA256SUMS")
+        # ZIP member names match fixed local filenames before extraction.
+        archive.extractall(assets, filenames)
+    hashes = {name: sha256(assets / name) for name in (package, docs)}
+    checksums = "".join(f"{digest}  {name}\n" for name, digest in hashes.items())
+    require((assets / "SHA256SUMS").read_bytes() == checksums.encode("ascii"),
+            "Read-back archive checksums differ from SHA256SUMS")
+
+    with tarfile.open(assets / docs, "r:gz") as archive:
+        markers = [entry for entry in archive if entry.name == "release.json"]
+        require(len(markers) == 1 and markers[0].isfile() and markers[0].size <= 4096,
+                "The read-back docs must contain one regular release.json")
+        with archive.extractfile(markers[0]) as marker:
+            identity = json.load(marker)
+    require(identity == {"package": "capstan", "version": version,
+                         "commit": commit, "source_ref": tag},
+            "The read-back docs identify a different package, version, release commit, or tag")
+
+    hashes["SHA256SUMS"] = sha256(assets / "SHA256SUMS")
+    return assets, {name: f"sha256:{digest}" for name, digest in hashes.items()}
+
+
+def hex_release_time(version):
+    try:
+        with urlopen(f"https://hex.pm/api/packages/capstan/releases/{quote(version, safe='')}",
+                     timeout=30) as response:
+            release = json.load(response)
+    except URLError:
+        raise Refused(f"Could not read Capstan {version} from Hex.pm") from None
+    require(release["version"] == version and release["has_docs"] is True and release["inserted_at"],
+            f"Hex.pm did not return a publication time and docs for Capstan {version}")
+    return release["inserted_at"]
+
+
+def tag_time(ref, tag, commit):
+    reference = github(ref, missing=True)
+    if reference is None:
+        return None
+    obj = reference["object"]
+    require(obj["type"] == "tag", f"{tag} already exists and must be an annotated tag")
+    annotation = github(f"{API}/git/tags/{obj['sha']}")
+    target = annotation["object"]
+    require(target["type"] == "commit" and target["sha"] == commit,
+            f"{tag} already points to a different commit")
+    require(annotation["tag"] == tag, f"The annotation for {tag} names a different tag")
+    require(annotation["tagger"]["date"], f"The annotation for {tag} has no tag time")
+    return annotation["tagger"]["date"]
+
+
+def missing_assets(release, expected):
+    seen = set()
+    uploaded = set()
+    starters = []
+    for asset in release["assets"]:
+        name = asset["name"]
+        require(name in expected and name not in seen, f"Unexpected GitHub release asset {name!r}")
+        seen.add(name)
+        if release["draft"] and asset["state"] == "starter" and asset["size"] == 0:
+            # GitHub can leave an empty starter when an upload fails upstream.
+            starters.append(asset["id"])
+        else:
+            require(asset["state"] == "uploaded" and asset["digest"] == expected[name],
+                    f"GitHub release asset {name!r} differs from the verified read-back")
+            uploaded.add(name)
+    return expected.keys() - uploaded, starters
+
+
+def verify_release(release, identity):
+    require(all(release.get(field) == value for field, value in identity.items()),
+            f"The GitHub release for {identity['tag_name']} differs from the verified release")
+
+
+def publish(commit, version, tag, ref, expected, notes, assets):
+    title = f"capstan {version}"
+    prerelease = "-" in version.split("+", 1)[0]
+    identity = {
+        "tag_name": tag, "name": title, "body": notes, "prerelease": prerelease,
+    }
+    tagged_at = tag_time(ref, tag, commit)
+
+    # The collection includes drafts, so retries can resume an interrupted upload.
+    pages = github(f"{API}/releases?per_page=100", paginate=True)
+    matches = [release for page in pages for release in page if release["tag_name"] == tag]
+    require(len(matches) <= 1, f"Multiple GitHub releases use {tag}")
+    release = matches[0] if matches else None
+    if release is not None:
+        require(tagged_at is not None, f"The existing GitHub release for {tag} has no tag ref")
+        verify_release(release, identity)
+
+    if tagged_at is None:
+        annotation = github(f"{API}/git/tags", method="POST", data={
+            "tag": tag, "message": title, "object": commit, "type": "commit",
+        })
+        github(f"{API}/git/refs", method="POST", data={
+            "ref": f"refs/tags/{tag}", "sha": annotation["sha"],
+        })
+        tagged_at = tag_time(ref, tag, commit)
+        require(tagged_at is not None, f"GitHub did not return the newly created {tag} tag")
+
+    if release is None:
+        release = github(f"{API}/releases", method="POST", data={
+            **identity, "target_commitish": commit, "draft": True,
+        })
+        verify_release(release, identity)
+
+    pending, starters = missing_assets(release, expected)
+    if not release["draft"]:
+        require(not pending, f"The published GitHub release for {tag} is missing assets")
+        return release["html_url"], tagged_at
+
+    for asset_id in starters:
+        github(f"{API}/releases/assets/{asset_id}", method="DELETE")
+    if pending:
+        gh(["release", "upload", tag, "--repo", f"github.com/{REPOSITORY}",
+             *(str(assets / name) for name in sorted(pending))],
+           f"upload the missing assets for {tag}", timeout=300)
+    endpoint = f"{API}/releases/{release['id']}"
+    draft = github(endpoint)
+    verify_release(draft, identity)
+    pending, _ = missing_assets(draft, expected)
+    require(not pending, "GitHub draft must contain all verified assets before publication")
+    if draft["draft"]:
+        fields = {"draft": False}
+        if prerelease:
+            fields["make_latest"] = "false"
+        github(endpoint, method="PATCH", data=fields)
+    published = github(endpoint)
+    verify_release(published, identity)
+    pending, _ = missing_assets(published, expected)
+    require(not published["draft"] and not pending,
+            "GitHub release read-back did not match the verified assets")
+    require(tag_time(ref, tag, commit) == tagged_at, f"GitHub tag {tag} changed during release")
+    return published["html_url"], tagged_at
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("release_commit", help="full SHA of the landed release commit")
+    parser.add_argument("--from-run", metavar="RUN_ID", help="resume from a completed Hex publish run")
+    parser.add_argument("--check", action="store_true", help="verify an existing run without publishing")
+    args = parser.parse_args()
+    if not re.fullmatch(SHA, args.release_commit):
+        parser.error("use the full lowercase 40-character release commit SHA from origin/main")
+    if args.from_run is not None and not re.fullmatch(r"[1-9][0-9]*", args.from_run):
+        parser.error("--from-run requires a positive numeric run ID")
+    if args.check and args.from_run is None:
+        parser.error("--check requires --from-run RUN_ID")
+
+    commit = args.release_commit
+    run_id = args.from_run
+    next_step = "Sign in to github.com with gh as a baselabs organization admin and retry."
+    try:
+        admit_admin()
+        next_step = "Use the landed release SHA with a version and release notes on origin/main."
+        admit_commit(commit)
+        version = release_version(commit)
+        notes = release_notes(git_file(commit, "CHANGELOG.md"), version)
+
+        tag = f"baselabs_capstan-v{version}"
+        ref = f"{API}/git/ref/tags/{quote(tag, safe='')}"
+        next_step = f"Inspect refs/tags/{tag} in {REPOSITORY} before retrying."
+        tag_time(ref, tag, commit)
+
+        if run_id is None:
+            run_id = dispatch_run(commit)
+            next_step = (f"Open https://github.com/{REPOSITORY}/actions/runs/{run_id} and resume "
+                         f"with scripts/release {commit} --from-run {run_id} after it succeeds.")
+            watch_run(run_id)
+
+        run_url = f"https://github.com/{REPOSITORY}/actions/runs/{run_id}"
+        next_step = (f"Inspect {run_url} and use a completed publish run for {commit} "
+                     "with successful upload and read-back jobs and retained assets.")
+        artifact = admit_run(run_id, commit)
+        with tempfile.TemporaryDirectory(prefix="capstan-release-") as directory:
+            assets, hashes = verified_assets(Path(directory), artifact, version, commit, tag)
+            next_step = f"Check Hex.pm and retry with --from-run {run_id}."
+            published_at = hex_release_time(version)
+            if args.check:
+                print(f"Verified {tag} at {commit} from publish run {run_id}")
+                for name, digest in hashes.items():
+                    print(f"  {name} {digest}")
+                print(f"Hex release time: {published_at}")
+                return 0
+
+            next_step = (f"Inspect the GitHub tag and release, then retry with "
+                         f"scripts/release {commit} --from-run {run_id}.")
+            url, tagged_at = publish(commit, version, tag, ref, hashes, notes, assets)
+        print(f"GitHub release: {url}\nTag time: {tagged_at}\nHex release time: {published_at}")
+        return 0
+    except DispatchUnknown as error:
+        print(f"release: {error}. Check https://github.com/{REPOSITORY}/actions/workflows/publish.yml "
+              f"for the run for {commit} before dispatching again.", file=sys.stderr)
+        return 4
+    except Refused as error:
+        print(f"release: {error}. {next_step}", file=sys.stderr)
+    except (KeyboardInterrupt, subprocess.TimeoutExpired):
+        print(f"release: Stopped waiting. {next_step}", file=sys.stderr)
+        return 4
+    except (OSError, ValueError, KeyError, TypeError, EOFError, tarfile.TarError, zipfile.BadZipFile):
+        print(f"release: Could not read GitHub, Hex, or the retained release files. {next_step}",
+              file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

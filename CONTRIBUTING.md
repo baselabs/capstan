@@ -116,4 +116,16 @@ or its single cluster-wide `@@server_uuid`; ADR-0013 records those.
 ## Pull requests
 
 Open pull requests against `main`. A maintainer runs CI on the change and lands it once CI passes.
-Releases are cut by the maintainers.
+
+## Releases
+
+After landing the release commit, a Baselabs organization admin authorized by
+[`publish.yml`](.github/workflows/publish.yml) runs `scripts/release <release_commit>` with the full
+SHA. The command uses Python 3.11 or newer and the admin's signed-in GitHub CLI. The workflow
+publishes to Hex and retains the verified read-back. The command uses the admin's account to
+create the annotated tag and publish the GitHub release with the changelog notes, both archives,
+and `SHA256SUMS`.
+
+Run `scripts/release <release_commit> --from-run <run_id>` to finish an existing publish run
+while GitHub retains its `release-assets` artifact. Add `--check` to verify the run and assets
+without creating a tag or release.

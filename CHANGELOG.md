@@ -8,9 +8,9 @@ All notable changes to capstan are documented here. The format follows
 
 ### Fixed
 
-- The Hex publish workflow creates the annotated source tag and GitHub release with verified
-  package and documentation archives. A recovery dispatch can finish a release from its retained
-  Hex read-back.
+- An organization admin can publish to Hex and create the annotated source tag and GitHub release
+  with one command. The command creates the tag under the organization's admin-only tag ruleset
+  and can finish a release from its retained Hex read-back.
 
 ## [2.0.0] - 2026-12-11
 

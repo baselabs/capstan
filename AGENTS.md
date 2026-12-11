@@ -155,10 +155,7 @@ starts it as a runner container; `CONTRIBUTING.md` describes providing it.
 
 ## CI/CD and releases
 
-Capstan owns its releases. Land the release commit through the landing tool, then dispatch
-[publish.yml](.github/workflows/publish.yml) from the default branch with that full SHA. The run
-publishes to Hex, verifies the registry read-back, and creates the annotated tag and GitHub release
-with the verified assets.
-
-To finish a release after a successful Hex read-back, dispatch the same workflow with the release
-commit and the prior run ID in `publish_run` while its `release-assets` artifact is retained.
+Land the release commit through the landing tool. A Baselabs organization admin runs
+`scripts/release <release_commit>` to publish to Hex and create the tag and GitHub release.
+The organization tag ruleset `version-tags-created-by-admins` reserves tag creation for admins.
+See [CONTRIBUTING.md](CONTRIBUTING.md#releases) for recovery.
