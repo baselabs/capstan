@@ -6,25 +6,49 @@ All notable changes to capstan are documented here. The format follows
 
 ## [Unreleased]
 
-- **Breaking:** Snapshot records use the same typed Elixir values as streamed records. Update
-  snapshot sinks that parse numeric or temporal strings. Streamed fixed-width `BINARY(n)` values
-  include the column's NUL padding, matching the stored width.
-- Decode MySQL `FLOAT`, `DOUBLE`, `YEAR` and `BIT` row images. Signedness follows MySQL's bitmap
-  ordering, including `YEAR` and excluding `BIT`.
-- Deliver zero `DATE` as `:zero_date` and zero `DATETIME` and `TIMESTAMP` as
-  `:zero_datetime`. Decode embedded SQL values in JSON through MySQL's JSON representation.
-- Schema changes carry qualified `objects` and possible `row_effects`, including
-  multi-table drops, rename swaps, partition exchanges, engine changes, and tablespace
-  transfers. Schema-change telemetry carries the full object list. The initial
-  snapshot halts for DDL that touches any unfinished table or has unknown object scope.
-- **Breaking for sinks matching DDL kinds:** unclassified statements now use
-  `:unknown`. `:other` is reserved for recognized account and role DDL. Renames,
-  database create/drop, index create/drop, and view drops have dedicated kinds.
-  Existing `schema` and `table` fields identify the primary object.
-- Update the `yaml_elixir` development dependency (pulled in by `mix_audit`) to 2.13.0 in the library and the reference example, for EEF-CVE-2026-140436.
-- Publish Hex releases through the shared Hex action: CI qualifies the package and docs archives declared in `.github/hex-packages.json`, and the dispatch-only publish workflow uploads those exact archives with GitHub workload identity, then reads them back; no stored Hex key is used.
-- Run every CI step under bash with `pipefail`, including the reference example job that sets its own working directory, so a failure behind a pipe fails its step; the MySQL init script passes the root password through `MYSQL_PWD`, not its arguments.
-- Audit the example project with both dependency feeds; add `mix_audit` as development and test tooling.
+Two contract changes make this a major release; [Upgrading to 2.0](documentation/how-to/upgrade-to-2-0.md)
+gives the code changes for each.
+
+### Changed
+
+- **Breaking:** snapshot records carry the same typed Elixir values as streamed records. In 1.x,
+  `handle_snapshot/2` received non-`NULL` columns as MySQL text strings. The value contract is in
+  `Capstan.Change`.
+- **Breaking:** `Capstan.SchemaChange` gains `objects` (every qualified table or view the statement
+  names, or `:unknown`) and `row_effects` (`:remove`, `:replace`, `:move`, `:rewrite`, or
+  `:unknown`). Renames, database create and drop, index create and drop, and view drops have their
+  own kinds; unclassified statements are `:unknown`, and `:other` now means only account and role
+  statements. `schema` and `table` name the first object.
+- **Breaking:** zero `DATE` values are `:zero_date`; zero `DATETIME` and `TIMESTAMP` values are
+  `:zero_datetime`. A zero `TIMESTAMP` was delivered as `~U[1970-01-01 00:00:00Z]`, and zero
+  `DATE` and `DATETIME` values halted.
+- **Breaking:** streamed `BINARY(n)` values keep their trailing NUL padding, matching the stored
+  width and the snapshot value.
+- An initial snapshot halts `:snapshot_schema_drifted` for DDL that names any unfinished snapshot
+  table, compared without ASCII case, and for DDL with unknown scope while any table is unfinished.
+  It previously checked only the statement's primary table.
+- `[:capstan, :schema_change, :received]` metadata gains `objects`.
+- `JSON` values decode embedded SQL values (decimals, dates, times, binary) the way MySQL renders
+  them in JSON, instead of halting. A JSON number that would lose digits as a float halts
+  `{:unsupported_column_type, detail}`.
+- `SET` values keep the column's character encoding.
+- Documentation moves to the ExDoc layout under `documentation/` (tutorials, topics, how-to), with a
+  compatibility page, a halt reference, an upgrade guide, `CONTRIBUTING.md` and `SECURITY.md`. The
+  getting-started Livebook moves to `documentation/tutorials/getting-started.livemd` and targets
+  2.0. Internal modules no longer appear in the API reference.
+- The copyright holder in `LICENSE` and `NOTICE` is BaseLabs Holdings LLC.
+- Hex releases are published from the package and documentation archives CI qualified for the
+  release commit, through GitHub workload identity; no stored Hex key is used.
+
+### Added
+
+- `FLOAT`, `DOUBLE`, `YEAR` and `BIT` columns decode to floats, integers and bitstrings. They halted
+  `{:unsupported_column_type, detail}` before.
+
+### Security
+
+- The `yaml_elixir` development dependency, pulled in by `mix_audit`, is updated to 2.13.0 in the
+  library and the reference example for EEF-CVE-2026-140436. It is not a runtime dependency.
 
 ## [1.3.3] - 2026-11-01
 

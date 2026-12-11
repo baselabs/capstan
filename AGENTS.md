@@ -12,10 +12,10 @@ fail-closed** on every condition that could otherwise lose or corrupt data silen
 
 **Pure Elixir** — no Rust/NIF, no MySQL replication-protocol dependency. The protocol client is
 in-library and probe-proven (`:gen_tcp`/`:ssl`/`:crypto` only; `decimal` + `jason` + `telemetry`).
-Elixir `~> 1.15`. **1.3.1 is the latest release; never pin 1.3.0** (its aurora-sim compose is
-first-boot broken). The rules below are grounded in live MySQL probes under `probe/`.
-`docs/ROADMAP.md` carries authored scope; current work comes from the GitHub queue
-`baselabs/capstan`. Dated narratives: `docs/reference/agent-history.md`.
+Elixir `~> 1.15`. The released version is `@version` in `mix.exs`; `CHANGELOG.md` records each
+release and the `[Unreleased]` changes. The rules below are grounded in live MySQL probes under
+`probe/`. Current work comes from the GitHub queue `baselabs/capstan`. User documentation lives in
+`documentation/`; contributor setup and the test tiers are in `CONTRIBUTING.md`.
 
 ## Critical rules
 
@@ -92,7 +92,7 @@ CI runs: `mix compile --warnings-as-errors`, `mix format --check-formatted`, `mi
 `mix dialyzer`; `mix quality` bundles format, credo and dialyzer. Run the ones that cover your change.
 
 **Publish gate:** a version bump or Hex publish requires a FULL documentation sweep first — every
-doc in the `mix.exs` `files:` set (including `notebooks/getting_started.livemd` and both
+doc in the `mix.exs` `files:` set (including `documentation/tutorials/getting-started.livemd` and both
 `examples/` READMEs) read end-to-end against the released behavior, version pins and instructions
 (read, not grep-checked), plus the relative-link sweep over the shipped set (zero broken;
 repo-only targets link absolutely). Stale text lives in the docs a change never touched.
@@ -112,23 +112,22 @@ repo-only targets link absolutely). Stale text lives in the docs a change never 
 
 ## Local substrate
 
-MySQL 8.0 and 8.4 run in the BaseLabs cluster (namespace `capstan`, managed from
-`~/Developer/infra/baselabs`) with the precondition variables. The `caching_sha2_password`
-replication user (with `LOCK TABLES`, for the C2 snapshot brief-lock) is seeded by
-**`scripts/mysql-init/`**, mounted by the cluster and CI. Ports live in **`.env`** (`MYSQL_PORT_80`
-/ `MYSQL_PORT_84`, `11619` / `15401`), read through Dotenvy in `config/runtime.exs`.
-`CAPSTAN_SUBSTRATE_CA_FILE` points at the 8.0 server's `ca.pem` (exported to
-`~/.config/baselabs/capstan/mysql-80-ca.pem`).
+MySQL 8.0 and 8.4 run with the precondition variables. The `caching_sha2_password` replication
+user (with `LOCK TABLES`, for the C2 snapshot brief-lock) is seeded by **`scripts/mysql-init/`**,
+mounted by every substrate and by CI. Ports live in **`.env`** (`MYSQL_PORT_80` / `MYSQL_PORT_84`,
+`11619` / `15401`), read through Dotenvy in `config/runtime.exs`. `CAPSTAN_SUBSTRATE_CA_FILE`
+points at the 8.0 server's `ca.pem`.
 
-No database container ships here (removed September 28, 2026). On the maintainer's machine, if a
-server is unreachable, stop and report it; never start a local MySQL or move a port. Elsewhere,
-any MySQL 8.0/8.4 pair with the same flags, credentials and init script works (`docs/testing.md`).
+No database container ships here (removed September 28, 2026). On a maintainer machine the servers
+are provided outside this repository; if a server is unreachable, stop and report it, and never
+start a local MySQL or move a port. Elsewhere, any MySQL 8.0/8.4 pair with the same flags,
+credentials and init script works (`CONTRIBUTING.md`).
 
 Destructive marquees (`:disposable_mysql`) run on a third, **disposable** MySQL 8.0 on
 `CAPSTAN_DISPOSABLE_MYSQL_PORT`, reset through `Capstan.MysqlCase.with_disposable_mysql/2` (a
 server-scoped lease, then refusal unless the server is marked disposable by schema
 `capstan_disposable`, is not a shared server by port or `@@server_uuid`, and is MySQL 8.0). CI
-starts it as a runner container; `docs/testing.md` describes providing it.
+starts it as a runner container; `CONTRIBUTING.md` describes providing it.
 
 - 8.0 `mysql-cdc-probe` @ `127.0.0.1:$MYSQL_PORT_80` — root is `mysql_native_password` (`probe/`
   authenticates as native root); replication user `capstan_sha2` / `capstan_sha2_pw`.
@@ -142,10 +141,15 @@ starts it as a runner container; `docs/testing.md` describes providing it.
 
 ## Docs & artifacts
 
-- **Tracked / publishable:** `AGENTS.md`, `README.md`, `CHANGELOG.md`, `usage-rules.md`,
-  `docs/adr/`, `docs/ROADMAP.md`, `docs/telemetry.md`, `docs/recipes.md`, the `examples/` READMEs,
-  `notebooks/`, `scripts/`, `LICENSE`. The `mix.exs` `files:` list ships every consumer doc the
-  README links; relative links in shipped docs must resolve inside the tarball.
+- **Tracked / publishable:** `AGENTS.md`, `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`,
+  `SECURITY.md`, `usage-rules.md`, `documentation/` (tutorials, topics, how-to; the getting-started
+  Livebook is `documentation/tutorials/getting-started.livemd`), `docs/adr/`, the `examples/`
+  READMEs, `scripts/`, `LICENSE`. Documentation follows the ash-project layout: `mix.exs` `docs/0`
+  lists every page in `extras` and `groups_for_extras`, and the `package/0` `files:` list and
+  `.github/hex-packages.json` must name the same file set (CI refuses a mismatch). Relative links in
+  shipped docs must resolve; repo-only targets link absolutely.
+- **Not tracked:** the roadmap and the dated agent history are machine-local, excluded through
+  `.git/info/exclude`, and never enter the public tree.
 - Machine-local agent state stays out of tracked files (local exclusion) and is never a bare-clone
   dependency. AI-tool state dirs (`.claude/`, `.serena/`) are gitignored.
 

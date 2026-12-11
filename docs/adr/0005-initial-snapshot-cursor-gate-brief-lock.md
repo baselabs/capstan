@@ -16,8 +16,8 @@ No other clause below is affected.
 
 C2 backfills the rows that pre-exist a capstan pipeline's start, woven into the continuously-running
 C1 stream so there is **no handoff instant to get wrong** — no gap and no duplicate at row
-granularity, resumable mid-backfill. The source is a read-only MySQL replica (a payment switch's
-replica, for the first design partner), so the mechanism may not write to the source, and MySQL has
+granularity, resumable mid-backfill. The source is a read-only MySQL replica (a production
+replica owned by another team), so the mechanism may not write to the source, and MySQL has
 **no `EXPORT_SNAPSHOT`** (Postgres's atomic snapshot-id export). The central constraint, forced live
 on 8.0: **there is no lock-free way to atomically pair a `START TRANSACTION WITH CONSISTENT SNAPSHOT`
 read view with an exact GTID position** — an in-transaction `@@global.gtid_executed` read returns the

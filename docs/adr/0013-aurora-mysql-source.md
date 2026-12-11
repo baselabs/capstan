@@ -251,8 +251,8 @@ failovers on `max_command_retries: 1` with loss 0 (the live red proof of the cyc
 writers' UUIDs in the checkpoint set, and the snapshot-across-failover halt-and-resume. The
 Aurora-INFERRED rows stay INFERRED — only a real cluster turns them OBSERVED.
 
-**OBSERVED on real (non-Aurora) MySQL during the 2026-09-29 build** (in-cluster throwaway
-servers built to `docs/testing.md`'s substrate flags, driven through capstan's own protocol
+**OBSERVED on real (non-Aurora) MySQL during the 2026-09-29 build** (throwaway servers built
+to the test-server flags in `CONTRIBUTING.md`, driven through capstan's own protocol
 client): `SELECT @@global.log_bin` returns the text `"1"` on MySQL 8.0.46 and 8.4.11 (never
 `"ON"`), the full six-variable row reads `["ROW","FULL","FULL","","ON","1"]` on both, and
 `Capstan.Config.check_preconditions/1` returns `:ok` on both — the gate's enabled literal and the

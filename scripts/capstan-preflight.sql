@@ -56,7 +56,7 @@ SELECT '== 2. GTID POSTURE ==' AS section;
 SELECT @@global.enforce_gtid_consistency AS enforce_gtid_consistency;
 SELECT @@global.gtid_executed AS gtid_executed;
 -- Non-empty gtid_purged means the earliest history is gone: a brand-new capstan
--- pipeline must be SEEDED with a start position (see usage-rules.md "First start")
+-- pipeline must be SEEDED with a start position (see documentation/how-to/start-from-now.md)
 -- rather than started on an empty checkpoint.
 SELECT @@global.gtid_purged AS gtid_purged,
        IF(@@global.gtid_purged = '', 'empty — fresh start possible', 'non-empty — SEED the checkpoint before first start') AS note;

@@ -1,6 +1,8 @@
-# The reference pipeline — capstan as a durable MySQL→MySQL replicator
+# Reference pipeline: a durable MySQL to MySQL replicator
 
-One `docker compose up` brings up the whole reference stack:
+This example runs capstan as an OTP release that copies one table from a source MySQL to a
+destination MySQL. It is for developers who want a complete, durable consumer to read or copy.
+One `docker compose up` brings up the whole stack:
 
 ```
 MySQL 8.0 (source, ROW binlog + GTID) ──binlog──> [this app] ──> MySQL 8.0 (destination)
@@ -9,12 +11,12 @@ MySQL 8.0 (source, ROW binlog + GTID) ──binlog──> [this app] ──> MyS
                                                    └─ durable GTID checkpoint (capstan_checkpoint)
 ```
 
-This is the runnable form of the pattern `docs/recipes.md` describes: a
-sink that records every delivery value-free, applies changes idempotently
-(because capstan is at-least-once in lib-owned checkpoint mode), and persists
-the processed GTID set so a restart resumes exactly where it left off — across
-a replica cutover too, because the position is a GTID *set*, never a log-file
-ordinal.
+It is the runnable form of the
+[Write an idempotent sink](../../documentation/how-to/write-an-idempotent-sink.md) guide. The sink
+records every delivery without row values, applies changes idempotently (capstan delivers at least
+once with a library-owned checkpoint), and stores the processed GTID set, so a restart resumes where
+it stopped. That holds across a replica cutover too, because the position is a GTID set, not a
+binlog file offset.
 
 All credentials here are throwaway local-example values, not secrets.
 
@@ -25,7 +27,7 @@ cd examples/replication_pipeline
 docker compose up -d --build          # source + destination + pipeline
 ```
 
-First boot is a full OTP-release build — a few minutes. Watch it flow:
+The first boot builds an OTP release and takes a few minutes. Then write and read rows:
 
 ```bash
 # write a row on the source
@@ -54,20 +56,19 @@ The checkpoint row (`capstan_checkpoint`) is what made that resume gap-free.
 
 | Piece | The lesson |
 | --- | --- |
-| `ReplicationPipeline.Sink` | receipts carry GTID/schema/table/op — never a row value (capstan Rule 1, upheld at the destination); the ledger is deliberately not deduplicated so at-least-once re-deliveries stay VISIBLE |
+| `ReplicationPipeline.Sink` | receipts carry GTID, schema, table and op, never a row value; the ledger is not deduplicated, so a repeated delivery stays visible |
 | `ReplicationPipeline.Materializer` | idempotent upsert-by-PK is what turns at-least-once delivery into exactly-once effects |
 | `ReplicationPipeline.CheckpointStore` | the durable GTID-set watermark in the destination DB; query faults return value-free errors and capstan applies retry-then-halt |
-| `ReplicationPipeline.BootSeed` | the first-boot position seed — an empty checkpoint would request the server's FULL retained history, and a server that has purged refuses it (`:data_gap`). See the module doc for why seed-once beats a persistent `start_position: :current` |
-| `docker-compose.yml` (source flags) | the six fail-closed source preconditions capstan checks at every connect |
+| `ReplicationPipeline.BootSeed` | the first-boot position seed: an empty checkpoint requests the server's whole retained history, and a server that has purged some of it halts `:data_gap`. Seeding once is safe; a persistent `start_position: :current` skips changes made while the pipeline was down |
+| `docker-compose.yml` (source flags) | the six source settings capstan checks at every connect |
 
-The mirror is intentionally minimal (one table, `id` PK). Real deployments
-extend `Materializer` per table — the seam is the point, not the schema.
+The mirror is minimal on purpose: one table with an `id` primary key. A real deployment extends
+`Materializer` per table.
 
 Teardown: `docker compose down -v`.
 
 ## CI
 
-The `reference-example` CI job builds this stack and runs the exact sequence
-above — insert, mirror+receipt+checkpoint assertions, pipeline restart,
-no-duplicate-receipt assertion — so the example can never silently rot out of
-sync with capstan's public sink API.
+The `reference-example` CI job builds this stack and runs the sequence above: insert, check the
+mirror, receipts and checkpoint, restart the pipeline, and check that no receipt repeats. A change
+to capstan's sink API that breaks this example fails CI.

@@ -1,14 +1,14 @@
 # Getting started with capstan
 
-## What you'll build
+## What you will build
 
-In about ten minutes, running the cells below, you will connect to MySQL as a replica,
-stream committed row changes into this notebook, then **kill the pipeline, change data while
-it's down, and restart it** — watching it resume with no row lost and no row duplicated. That
-resume property is what capstan is for.
+This tutorial is for Elixir developers who have not used capstan before. In about fifteen minutes
+you connect to a local MySQL as a replica, backfill the rows a table already holds, stream new
+changes as they commit, and see a schema change arrive. Then you stop the pipeline, change data
+while it is down, and restart it: nothing is lost and nothing arrives twice.
 
 You need [Docker](https://docker.com) and [Livebook](https://livebook.dev). Start a throwaway
-MySQL 8 (fully disposable — you delete it at the end):
+MySQL 8.0 with the settings capstan requires; you delete it at the end:
 
 ```shell
 docker run -d --name capstan-intro -p 127.0.0.1:5698:3306 \
@@ -18,35 +18,49 @@ docker run -d --name capstan-intro -p 127.0.0.1:5698:3306 \
   --server-id=1
 ```
 
-Give it ~30 seconds to initialise, then run the cells top to bottom.
+Wait about 30 seconds for it to initialize, then run the cells from top to bottom.
 
 ```elixir
 Mix.install([
-  {:capstan, "~> 1.3"},
+  {:capstan, "~> 2.0"},
   {:myxql, "~> 0.7"}
 ])
 ```
 
-## Connect and create a table
+## Create a table with existing rows
+
+The `orders` table holds a `DECIMAL`, a `FLOAT` and a `DATE`. One existing row has MySQL's zero
+date, `0000-00-00`, which the default SQL mode refuses, so this connection clears the mode first.
 
 ```elixir
-db_opts = [hostname: "127.0.0.1", port: 5698, username: "root", password: "demo"]
-{:ok, db} = MyXQL.start_link(db_opts)
+mysql = [hostname: "127.0.0.1", port: 5698, username: "root", password: "demo"]
+
+{:ok, db} =
+  MyXQL.start_link(mysql ++ [after_connect: &MyXQL.query!(&1, "SET SESSION sql_mode = ''")])
 
 MyXQL.query!(db, """
-CREATE TABLE IF NOT EXISTS shop.orders (
+CREATE TABLE shop.orders (
   id INT PRIMARY KEY,
   amount DECIMAL(10,2),
+  weight FLOAT,
+  shipped_on DATE,
   status VARCHAR(20)
 )
 """)
+
+MyXQL.query!(db, """
+INSERT INTO shop.orders VALUES
+  (1, 10.50, 1.25, '2026-12-01', 'shipped'),
+  (2, 20.00, 0.5, '0000-00-00', 'new')
+""")
 ```
 
-## A durable checkpoint store — the whole contract is two callbacks
+## Store the position and the snapshot progress
 
-capstan persists exactly one value per pipeline: the set of transactions already processed.
-Here is a complete, durable, file-backed implementation. In production this is a database
-table, but the `Capstan.CheckpointStore` contract is identical either way:
+capstan keeps two small values per pipeline. The checkpoint is the set of transactions already
+processed, so a restart resumes after them. The snapshot state records how far the backfill of
+existing rows has read. Both stores below write a file; in production they write a row in your
+database. Each one implements `start_link/1`, `read/1` and `write/2`.
 
 ```elixir
 defmodule FileStore do
@@ -65,34 +79,63 @@ defmodule FileStore do
   @impl true
   def write(store, gtid_set) do
     path = Agent.get(store, & &1)
-    tmp = path <> ".tmp"
-    File.write!(tmp, gtid_set)
-    File.rename!(tmp, path)
-    :ok
+    File.write!(path <> ".tmp", gtid_set)
+    File.rename!(path <> ".tmp", path)
+  end
+end
+
+defmodule FileSnapshotStore do
+  @behaviour Capstan.SnapshotStore
+
+  def start_link(opts), do: Agent.start_link(fn -> Keyword.fetch!(opts, :path) end)
+
+  @impl true
+  def read(store) do
+    case File.read(Agent.get(store, & &1)) do
+      {:ok, binary} -> {:ok, :erlang.binary_to_term(binary, [:safe])}
+      {:error, :enoent} -> {:ok, nil}
+    end
+  end
+
+  @impl true
+  def write(store, state) do
+    path = Agent.get(store, & &1)
+    File.write!(path <> ".tmp", :erlang.term_to_binary(state))
+    File.rename!(path <> ".tmp", path)
   end
 end
 ```
 
-## A sink — committed transactions are delivered here
+## Write a sink
 
-A sink implements `Capstan.Sink`. Each committed transaction arrives as a
-`Capstan.Transaction` whose `changes` is a **single-pass enumerable** of `Capstan.Change` —
-enumerate it exactly once, and dedup (if you dedup) only via `Capstan.Gtid.member?/2`, never
-an ordinal comparison. This one forwards each transaction to the notebook so you can see it:
+A sink implements `Capstan.Sink`. `handle_snapshot/2` receives existing rows in chunks,
+`handle_transaction/1` receives each committed transaction, and `handle_schema_change/2` receives
+each DDL statement. This one forwards everything to the notebook process so you can look at it.
+
+`txn.changes` can be enumerated only once, so the sink reads it with a single `Enum.map/2`.
 
 ```elixir
 defmodule DemoSink do
   @behaviour Capstan.Sink
 
   @impl true
+  def handle_snapshot(changes, meta) do
+    send(:notebook, {:snapshot, meta.table, Enum.map(changes, & &1.record), meta.final_chunk?})
+    :ok
+  end
+
+  @impl true
   def handle_transaction(txn) do
-    changes = Enum.map(txn.changes, &{&1.op, &1.table, &1.record})
-    send(:notebook, {:txn, txn.gtid, changes})
+    changes = Enum.map(txn.changes, &{&1.op, &1.record || &1.old_record})
+    send(:notebook, {:transaction, txn.gtid, changes})
     {:ok, txn.position}
   end
 
   @impl true
-  def handle_schema_change(_change, _position), do: :ok
+  def handle_schema_change(change, _position) do
+    send(:notebook, {:schema_change, change.kind, change.objects, change.row_effects})
+    :ok
+  end
 end
 
 Process.register(self(), :notebook)
@@ -100,7 +143,7 @@ Process.register(self(), :notebook)
 collect = fn count ->
   for _ <- 1..count do
     receive do
-      {:txn, gtid, changes} -> %{gtid: gtid, changes: changes}
+      message -> message
     after
       10_000 -> :timeout
     end
@@ -108,103 +151,102 @@ collect = fn count ->
 end
 ```
 
-## Seed the start position, then start the pipeline
+## Start the pipeline
 
-An empty checkpoint would ask the server for its *entire* retained history (and a server that
-has purged old logs refuses that — capstan halts `:data_gap`). Seeding the checkpoint with the
-server's current position means "start from now" — the exact recipe a production deployment
-uses:
+The `snapshot:` block backfills `shop.orders` before streaming it. The checkpoint starts empty;
+capstan seeds it with the position the backfill starts from.
 
 ```elixir
-checkpoint_path = Path.join(System.tmp_dir!(), "capstan_intro_checkpoint")
-File.rm(checkpoint_path)
-
-%{rows: [[gtid_executed]]} = MyXQL.query!(db, "SELECT @@global.gtid_executed")
-File.write!(checkpoint_path, gtid_executed)
+dir = Path.join(System.tmp_dir!(), "capstan_intro")
+File.rm_rf!(dir)
+File.mkdir_p!(dir)
 
 start_pipeline = fn ->
   Capstan.start_link(
-    connection: [
-      host: "127.0.0.1",
-      port: 5698,
-      username: "root",
-      password: "demo",
-      ssl: false
-    ],
+    connection: [host: "127.0.0.1", port: 5698, username: "root", password: "demo", ssl: false],
     server_id: 9001,
     sink: DemoSink,
-    checkpoint_store: [module: FileStore, options: [path: checkpoint_path]],
-    tables: [{"shop", "orders"}]
+    checkpoint_store: [module: FileStore, options: [path: Path.join(dir, "checkpoint")]],
+    tables: [{"shop", "orders"}],
+    snapshot: [
+      store: [module: FileSnapshotStore, options: [path: Path.join(dir, "snapshot")]]
+    ]
   )
 end
-
-{:ok, pipeline} = start_pipeline.()
-```
-
-> `ssl: false` keeps this notebook simple against a local throwaway server. Against a real
-> replica capstan requires TLS with an explicit peer-verification choice, or it refuses to
-> start — see [usage-rules](https://hexdocs.pm/capstan/usage-rules.html).
-
-## Watch committed changes arrive
-
-```elixir
-MyXQL.query!(db, "INSERT INTO shop.orders VALUES (1, 10.50, 'new'), (2, 20.00, 'new')")
-MyXQL.query!(db, "UPDATE shop.orders SET status = 'settled' WHERE id = 1")
-MyXQL.query!(db, "DELETE FROM shop.orders WHERE id = 2")
-
-collect.(3)
-```
-
-Three transactions. Note the two-row insert arrives as **one** transaction with both changes —
-a sink sees whole commits, never fragments.
-
-## The point: kill it, change data while it's down, restart
-
-```elixir
-:ok = Capstan.stop(pipeline)
-
-# committed while the pipeline is DOWN:
-MyXQL.query!(db, "INSERT INTO shop.orders VALUES (3, 99.99, 'while-down')")
 
 {:ok, pipeline} = start_pipeline.()
 collect.(1)
 ```
 
-The insert made while capstan was dead arrives on restart — **nothing lost** — and none of the
-earlier transactions replay — **nothing duplicated** — because the durable checkpoint survived
-and the pipeline resumed exactly past it. Swap the file-backed `FileStore` for a
-database-backed one and this is production behaviour.
+The two existing rows arrive in one chunk, the table's last. Look at the values: `amount` is a
+`Decimal`, `weight` is a float, `shipped_on` is a `Date`, and the zero date is the atom
+`:zero_date`. Streamed rows use exactly the same terms.
 
-## Cleanup
+> `ssl: false` keeps this tutorial short against a local server. Against a real source, capstan
+> requires TLS with an explicit verification choice; see
+> [Connect over TLS](https://hexdocs.pm/capstan/connect-over-tls.html).
+
+## Stream committed changes
 
 ```elixir
-Capstan.stop(pipeline)
-File.rm(checkpoint_path)
+MyXQL.query!(db, "INSERT INTO shop.orders VALUES (3, 7.25, 2.0, '2026-12-10', 'new'), (4, 5.00, 0.25, NULL, 'new')")
+MyXQL.query!(db, "UPDATE shop.orders SET status = 'shipped' WHERE id = 3")
+MyXQL.query!(db, "DELETE FROM shop.orders WHERE id = 2")
+
+collect.(3)
+```
+
+Three transactions. The two-row insert arrives as one transaction with both rows: a sink sees
+whole commits, never parts of one.
+
+## Receive a schema change
+
+```elixir
+MyXQL.query!(db, "ALTER TABLE shop.orders ADD COLUMN note VARCHAR(50)")
+
+collect.(1)
+```
+
+capstan never delivers the statement text. A `Capstan.SchemaChange` names the tables it touches in
+`objects` and what it can do to existing rows in `row_effects`. Here `objects` is
+`[{"shop", "orders"}]` and `row_effects` is `[:rewrite]`, because adding a column changes the
+shape of every row. A sink that mirrors tables uses these to decide whether to act or halt.
+
+## Stop, change data, restart
+
+```elixir
+:ok = Capstan.stop(pipeline)
+
+MyXQL.query!(db, "INSERT INTO shop.orders VALUES (5, 99.99, 3.5, '2026-12-11', 'new', 'while down')")
+
+{:ok, pipeline} = start_pipeline.()
+collect.(1)
+```
+
+The insert made while the pipeline was stopped arrives after the restart, so nothing is lost. No
+earlier transaction arrives again, and the backfill does not repeat, because both stores kept
+their values. Replace the file stores with database-backed ones and this is how a production
+pipeline behaves.
+
+## Clean up
+
+```elixir
+:ok = Capstan.stop(pipeline)
+File.rm_rf!(dir)
 ```
 
 ```shell
 docker rm -f capstan-intro
 ```
 
-## Where to next
+## Next steps
 
-- [usage-rules](https://hexdocs.pm/capstan/usage-rules.html) — the full consumer contract:
-  delivery guarantees, dedup, checkpoint semantics, telemetry, and every fail-closed halt.
-- [recipes](https://hexdocs.pm/capstan/recipes.html) — production recipes, including the
-  Amazon Aurora MySQL one: the cluster parameter group, `binlog retention hours`, the writer
-  endpoint, and TLS with the AWS CA bundle.
-- [README](https://github.com/baselabs/capstan) — substrate requirements and the
-  `scripts/capstan-preflight.sql` readiness check for a real source.
-
-**Managed sources.** Aurora MySQL version 3 (the MySQL 8.0-compatible line) is a named source
-([ADR-0013](https://github.com/baselabs/capstan/blob/main/docs/adr/0013-aurora-mysql-source.md)).
-Two things this notebook's throwaway server did not exercise: `log_bin` (the gate's sixth
-variable — on by default here, and the ONE variable that names a binlog-disabled Aurora,
-because Aurora's `binlog_format` still reads `ROW` when its cluster group turns logging off),
-and failovers — a promoted writer behind the same endpoint resumes with loss 0 and the
-checkpoint set gaining both writers' UUIDs. You can watch that behavior locally with no AWS
-account: `docker compose -f scripts/aurora-sim/docker-compose.yml up -d` from the repo, then
-`mix test --only aurora_sim`.
-
-One thing you did **not** see above: a single row value in any log line. That is capstan's
-value-free contract (Rule 1), and it holds in production too.
+* [Write an idempotent sink](https://hexdocs.pm/capstan/write-an-idempotent-sink.html) turns this
+  sink and these stores into database-backed ones.
+* [Delivery and checkpoints](https://hexdocs.pm/capstan/delivery-and-checkpoints.html) explains
+  what the sink receives and when.
+* [Compatibility](https://hexdocs.pm/capstan/compatibility.html) lists the server settings,
+  privileges and versions a real source needs, and the preflight script that checks them.
+* [Stream from Amazon Aurora MySQL](https://hexdocs.pm/capstan/stream-from-aurora-mysql.html)
+  covers the managed-source settings and failovers.
+* [Halts and errors](https://hexdocs.pm/capstan/halts.html) explains every reason a pipeline stops.

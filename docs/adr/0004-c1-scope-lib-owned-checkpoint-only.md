@@ -41,8 +41,8 @@ contract surface exists and is validated. What C1 does not do is **run** a sink-
 populated store from its persisted watermark and starts a fresh store from the server's currently
 available log.
 
-This SUPERSEDES the design's sink-owned / start-position scope for C1. The deferred work is
-tracked in `docs/ROADMAP.md`.
+This SUPERSEDES the design's sink-owned / start-position scope for C1. The deferred work was
+tracked in the project roadmap; both modes and both start-position overrides have since shipped.
 
 ## Consequences
 

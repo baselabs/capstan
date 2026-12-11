@@ -4,19 +4,18 @@
 # `capstan_example.demo` table as it streams. Run it, then INSERT/UPDATE/DELETE rows in that table
 # and watch them appear. Full walkthrough: examples/README.md.
 #
-#   docker compose up -d --wait                 # bring up the dev substrate first
-#   mix run examples/print_consumer.exs
+#   SOURCE_PORT=3306 SOURCE_USER=root SOURCE_PASSWORD=probe mix run examples/print_consumer.exs
 #
-# Defaults target the dev substrate; an adopter points the `connection:` block at their own replica
-# (host/port/user/password/TLS) via the SOURCE_* env vars. Nothing here is capstan-test-only.
+# The defaults match the contributor test server in CONTRIBUTING.md. Point the `connection:` block at
+# another source with the SOURCE_HOST, SOURCE_PORT, SOURCE_USER and SOURCE_PASSWORD variables.
 
-# --- the sink: three callbacks are the whole consumer contract (usage-rules.md) -------------------
+# --- the sink: two callbacks are the whole consumer contract in this mode (Capstan.Sink) ---------
 defmodule PrintSink do
   @behaviour Capstan.Sink
 
   @impl Capstan.Sink
   def handle_transaction(%Capstan.Transaction{gtid: gtid, changes: changes} = txn) do
-    # `changes` is a single-pass Enumerable — enumerate exactly ONCE (never length/1). Here we just
+    # `changes` is a single-pass Enumerable: enumerate exactly ONCE (never length/1). Here we just
     # print; a real sink applies each change as an idempotent UPSERT/DELETE keyed on the PK.
     Enum.each(changes, fn %Capstan.Change{
                             op: op,
@@ -35,13 +34,13 @@ defmodule PrintSink do
     IO.puts("[txn #{gtid}] committed\n")
 
     # {:ok, position} advances the lib-owned checkpoint to this transaction's position. {:error, _}
-    # would HALT fail-closed without advancing (re-delivered on restart — at-least-once).
+    # would HALT fail-closed without advancing (delivered again after a restart: at-least-once).
     {:ok, txn.position}
   end
 
   @impl Capstan.Sink
   def handle_schema_change(%Capstan.SchemaChange{schema: s, table: t, kind: kind}, _position) do
-    # DDL arrives as structured schema/table/kind only — the raw statement text is redacted (Rule 1).
+    # DDL arrives as structured fields only; capstan never delivers the statement text.
     IO.puts("[ddl] #{kind} #{s}.#{t}\n")
     :ok
   end
@@ -49,9 +48,9 @@ end
 
 # --- a minimal checkpoint store, SEEDABLE with a start position -----------------------------------
 # Process-lifetime only (not durable across a restart). Production implements these same two
-# callbacks over storage it already trusts (usage-rules.md § Checkpoint store). Seeding it with the
-# source's current `@@global.gtid_executed` starts the stream "from now" instead of replaying all
-# retained history (usage-rules.md § First start).
+# callbacks over storage it already trusts (documentation/how-to/write-an-idempotent-sink.md). Seeding
+# it with the source's current `@@global.gtid_executed` starts the stream "from now" instead of
+# replaying all retained history (documentation/how-to/start-from-now.md).
 defmodule ExampleStore do
   @behaviour Capstan.CheckpointStore
 
@@ -86,8 +85,8 @@ if start_gtid in [nil, ""], do: IO.puts("(no START_GTID — replaying all retain
       port: port,
       username: System.get_env("SOURCE_USER") || "capstan_sha2",
       password: System.get_env("SOURCE_PASSWORD") || "capstan_sha2_pw",
-      # The dev substrate is plaintext. A real source uses TLS: `ssl: true` + `cacertfile:` (and
-      # `server_name_indication: :disable` for MySQL's SAN-less auto-cert) — see usage-rules.md.
+      # The local test server is plaintext. A real source uses TLS with `ssl_opts: [cacertfile: ...]`;
+      # see documentation/how-to/connect-over-tls.md.
       ssl: false
     ],
     server_id: String.to_integer(System.get_env("CAPSTAN_SERVER_ID") || "9001"),

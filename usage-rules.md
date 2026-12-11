@@ -1,513 +1,295 @@
-# capstan usage rules
+# Rules for working with capstan
 
-capstan streams committed MySQL row changes from the binary log to a **sink** in your
-supervision tree. This file is the consumer-facing contract; the permanent decision record is in
-`docs/adr/`.
+capstan streams committed MySQL row changes from the binary log to a sink module in your
+supervision tree. These rules are for developers and coding agents writing a sink, a checkpoint
+store or a pipeline configuration. The guides under `documentation/` explain each topic in full,
+and `docs/adr/` records why the design is the way it is.
 
-> **Checkpoint modes:** **lib-owned** (default — capstan persists the processed GTID
-> set) and **sink-owned** (C1a — the sink persists its data and the position atomically
-> together; see "Sink-owned checkpoint mode").
+## Configuring a pipeline
 
-## Starting a pipeline
-
-Configure each pipeline explicitly at `Capstan.start_link/1` — there is no global mutable state.
+- Pass every setting to `Capstan.start_link/1` or the `{Capstan, opts}` child spec. capstan has
+  no application environment and no global state.
+- Always set `connection: [port: ...]`. The port has no default; leaving it out returns
+  `{:error, :config_invalid}`.
+- Give every pipeline a `server_id` that no other replica in the topology uses. A missing one
+  returns `:server_id_required`; a duplicate halts `:server_id_conflict` at runtime.
+- Spell option keys exactly. An unknown key at the top level, in `connection:`, in `snapshot:`
+  or in a store block returns `:unknown_option`; it is never ignored.
+- Treat `{:ok, pid}` as "configuration accepted", not "connected". Connection and server
+  failures arrive later as halts.
+- Keep `stream_timeout_ms` greater than `heartbeat_period_ms`, or the start returns
+  `:invalid_liveness_config`. Both must be positive integers below 2^32 milliseconds.
+- Use `tables: [{"schema", "table"}, ...]` to deliver only some tables. Filtered transactions
+  are still checkpointed. The default, `:all`, delivers every table.
+- Expect peak memory to grow with the largest single transaction on the source, because a
+  transaction is held whole until the sink returns. A snapshot adds one chunk.
 
 ```elixir
+# Correct
 Capstan.start_link(
   connection: [
     host: "replica.internal",
     port: 3306,
     username: "capstan",
-    password: "…",
+    password: System.fetch_env!("CAPSTAN_PASSWORD"),
     database: "orders",
-    ssl: true,                                  # default true (ADR-0002)
-    ssl_opts: [cacertfile: "/etc/ssl/mysql-ca.pem", server_name_indication: :disable],
-    auth_plugins: [:caching_sha2_password]      # default; name :mysql_native_password to allow it
+    ssl_opts: [cacertfile: "/etc/ssl/mysql-ca.pem"]
   ],
-  server_id: 1001,                              # replica identity; MUST be unique in the topology
-  sink: MyApp.OrdersSink,                       # implements Capstan.Sink
-  checkpoint_store: [module: MyApp.Store, options: []],   # lib-owned mode; see below
-  start_position: :checkpoint,                  # :checkpoint (default) | %Position{} | :current
-  tables: [{"orders", "line_items"}],           # or :all (default); filter applied before decode
-  max_command_retries: 5,                       # default 5; pre-establish failures only
-  xa: :track,                                   # default :refuse; see "XA transactions"
-  batch: [max_transactions: 1000, flush_ms: 500],  # optional; see "Batching"
-  max_prepared_transactions: 10_000,            # the :track prepared-pool bound
-  reconnect_backoff: 1_000,                     # default; ms between reconnect attempts
-  heartbeat_period_ms: 15_000,                  # default; server heartbeat on a quiet stream
-  stream_timeout_ms: 60_000                     # default; MUST be > heartbeat_period_ms
+  server_id: 1001,
+  sink: MyApp.OrdersSink,
+  checkpoint_store: [module: MyApp.CheckpointStore, options: []]
 )
+
+# Incorrect: no port, no TLS verification choice, no server_id
+Capstan.start_link(connection: [host: "replica.internal"], sink: MyApp.OrdersSink)
 ```
 
-- Returns `{:ok, supervisor_pid}` or `{:error, reason}` with a value-free reason.
-  A bad substrate or config is refused **before** any socket opens. An option key outside
-  the documented surface — a misspelled key (`stream_timeout:` for `stream_timeout_ms:`) at
-  the top level, in `connection:`, in `snapshot:`, or in a store block — is refused
-  `:unknown_option` rather than silently defaulted.
-- Embed it with the child spec: `{Capstan, connection: [...], server_id: ..., sink: ...,
-  checkpoint_store: [...]}`.
+Every option, its type and its default are in the `Capstan.start_link/1` docs.
 
-### TLS (ADR-0002)
+## TLS
 
-`ssl` defaults **true**. With TLS on you MUST make an explicit peer-verification choice, or start
-fails closed with `:tls_verification_unspecified`:
-
-- authenticated: pass `cacertfile:` (or `cacerts:`). MySQL's auto-generated cert is self-signed
-  with no SAN, so also pass `server_name_indication: :disable` (VERIFY_CA — chain verified,
-  hostname not); or
-- unauthenticated confidentiality only: pass `verify: :verify_none` explicitly; or
-- opt out entirely with `ssl: false`.
-
-### Streaming liveness
-
-A silent half-open partition cannot hang the pipeline: capstan asks the server for a
-replication heartbeat every `heartbeat_period_ms` (default 15 000) of stream idleness, and a
-liveness timer declares the stream dead when **no** frame — event or heartbeat — arrives
-within `stream_timeout_ms` (default 60 000, tolerating three missed heartbeats). On fire it
-emits `[:capstan, :connection, :stream_timeout]`, drops the connection, and reconnects; a
-persistent partition halts `:stream_stalled`. `stream_timeout_ms` MUST exceed
-`heartbeat_period_ms`, or the pipeline refuses to start (`:invalid_liveness_config`) — a
-window at or below the heartbeat interval would false-drop a healthy idle stream. All three
-values must be positive integers within the schedulable timer ceiling (2^32−1 ms ≈ 49.7
-days); anything else is refused `:config_invalid` before any socket opens.
-
-### Start positions
-
-`start_position:` accepts three forms. **`:checkpoint`** (default) resumes from the
-position authority — the checkpoint store (lib-owned) or your `checkpoint/0`
-(sink-owned). An **explicit `%Capstan.Position{}`** resumes BOTH the dump and the
-dedup watermark from that position — you assert it is a safe resume point; transactions
-it covers are not re-delivered, everything after it streams. **`:current`** reads the
-server's live `@@global.gtid_executed` once, pre-dump, and resumes from it — "start
-from now" without pre-seeding.
-
-### First start — an empty checkpoint requests FULL retained history
-
-A never-written store sends the binlog dump an **empty GTID set**, which means "everything
-the server still retains". Two consequences:
-
-- On a server that has already purged its earliest logs (`@@global.gtid_purged` non-empty),
-  the server refuses the dump and the pipeline halts `:data_gap`.
-- On a server with complete retained history, the sink replays **all of it** from the top.
-
-To start "from now" instead, **seed the checkpoint store** before first start with the
-server's current executed set — the store is the position authority, so a pre-seeded value
-is simply resumed from:
+- TLS is on by default. Make an explicit verification choice, or the start returns
+  `:tls_verification_unspecified`.
+- Verify the server: pass `cacertfile:` or `cacerts:` in `ssl_opts`.
+- For MySQL's auto-generated self-signed certificate, which has no matching hostname, also pass
+  `server_name_indication: :disable`. The chain is still verified.
+- Pass `verify: :verify_none` only when you accept an unauthenticated server, and
+  `ssl: false` only on a trusted network.
 
 ```elixir
-# 1. Read the server's current position with any MySQL client:
-#      SELECT @@global.gtid_executed;
-# 2. Write that string into your store before starting the pipeline:
-:ok = MyApp.Store.write(store, gtid_executed)
-# Capstan.start_link/1 now resumes from it — nothing before it is delivered.
+# Correct: chain verified, hostname check off for a self-signed server certificate
+ssl_opts: [cacertfile: "/etc/ssl/mysql-ca.pem", server_name_indication: :disable]
+
+# Incorrect: TLS on with no verification choice
+ssl_opts: []
 ```
 
-### Value-free start-up refusals
+The [Connect over TLS](documentation/how-to/connect-over-tls.md) guide covers each case.
 
-`Capstan.start_link/1` returns `{:error, reason}` with one of:
-`:server_id_required`, `:config_invalid`, `:tls_verification_unspecified`,
-`:invalid_liveness_config`, `:unknown_option`, `:invalid_sink`,
-`:sink_missing_handle_transaction`, `:sink_missing_checkpoint`,
-`:sink_missing_handle_schema_change`, `:checkpoint_store_required`. In snapshot mode
-also: `:sink_missing_handle_snapshot`, `:snapshot_table_not_captured`, and `:config_invalid` for a
-mis-shaped `snapshot:` block or a `tables: :all` snapshot set with a concrete capture list (see
-Initial snapshot). An unsupported snapshot column type returns `{:unsupported_column_type, detail}`.
-No row value,
-column value, or password ever appears in an error, log line, or telemetry payload (Rule 1).
+## Writing a sink
 
-## The `Capstan.Sink` behaviour
-
-Five callbacks; every one is `@optional_callbacks` — which are required depends on the mode:
-
-| Callback | Required when |
-| --- | --- |
-| `handle_transaction/1` | always |
-| `handle_schema_change/2` | always |
-| `handle_snapshot/2` | snapshot mode |
-| `handle_batch/2` | `batch: [mode: :sink_owned]` |
-| `checkpoint/0` | sink-owned checkpoint mode (`checkpoint_store:` omitted) |
+- Implement `Capstan.Sink`. `handle_transaction/1` and `handle_schema_change/2` are always
+  required; `handle_snapshot/2`, `handle_batch/2` and `checkpoint/0` are required by the modes
+  that use them. A missing callback returns `:sink_missing_<callback>` from `start_link`.
+- Enumerate `txn.changes` exactly once. It is typed `Enumerable.t()`, not a list. Never call
+  `length/1` or `Enum.count/1` on it, and never enumerate it twice.
+- Return `{:ok, txn.position}` only after the transaction is durable.
+- Return a value-free `{:error, reason}` to stop. The pipeline halts before the checkpoint
+  moves, and the same transaction is delivered again after a restart.
+- Make the sink idempotent. Delivery is at least once: after a crash, transactions after the
+  last checkpoint are delivered again.
 
 ```elixir
-@callback handle_transaction(Capstan.Transaction.t()) ::
-            {:ok, Capstan.Position.t()} | {:error, term()}
+# Correct: one pass
+Enum.each(txn.changes, &apply_change/1)
 
-@callback handle_schema_change(Capstan.SchemaChange.t(), Capstan.Position.t()) ::
-            :ok | {:error, term()}
-
-@callback handle_snapshot([Capstan.Change.t()], Capstan.Snapshot.Meta.t()) ::
-            :ok | {:error, term()}
-
-@callback handle_batch([term()], Capstan.Position.t()) ::
-            {:ok, Capstan.Position.t()} | {:error, term()}
-
-@callback checkpoint() :: {:ok, Capstan.Position.t() | nil} | {:error, term()}
+# Incorrect: two passes over a single-pass enumerable
+if length(txn.changes) > 0, do: Enum.each(txn.changes, &apply_change/1)
 ```
 
-Three load-bearing rules — each guards a silent-loss class the type signature alone does not:
+## Deduplicating
 
-1. **`changes` is `Enumerable.t()`, not a list. Never call `length/1` / `Enum.count/1` on it.**
-   C1 delivers a list, but the type is the day-one contract: a later row makes `changes` a lazy,
-   single-pass, disk-backed enumerable valid only during the delivery call. Enumerate exactly
-   once, streaming (`Enum.reduce/3`, `Enum.each/2`, `for`, or a single-pass `Stream`).
-
-2. **Dedup with `Capstan.Gtid.member?/2` — never an ordinal comparison.** A GTID set is
-   legitimately non-contiguous (failover, purge, multi-source), so `commit_lsn <= checkpoint`-style
-   comparison silently skips or re-applies. Skip a transaction when
-   `Capstan.Gtid.member?(checkpoint_set, {uuid, gno})` is true.
-
-3. **The checkpoint is a PROCESSED watermark, not a delivery log.** It records every committed
-   GTID processed — delivered *and* filtered. It does not mean "delivered".
-
-Read `objects` and `row_effects` from each `Capstan.SchemaChange` before acknowledging it.
-For a table mirror, check every listed object and reconcile effects that can change rows
-without row events. Treat `:unknown` as unresolved impact. Return a value-free
-`{:error, reason}` if you cannot establish or handle the impact. Capstan halts before
-checkpointing the DDL. See `Capstan.SchemaChange` for the field contract.
-
-### Batching
-
-`batch: [max_transactions: n, flush_ms: ms, mode: :lib_owned | :sink_owned]` batches the
-DURABLE side (absent — no batching; per-transaction delivery and checkpoint,
-byte-for-byte the C1 behavior).
-
-- **`:lib_owned`** (default): delivery stays per-transaction (`handle_transaction/1`
-  unchanged); only the durable CHECKPOINT write batches — one write of the batch's
-  newest position at the bound (`max_transactions`) or the deadline (`flush_ms`),
-  whichever first. The crash-replay window widens from one transaction to at most the
-  un-flushed batch tail; dedup on restart already covers replay (set membership).
-- **`:sink_owned`**: the DELIVERY itself batches — your sink receives ONE
-  `c:Capstan.Sink.handle_batch/2` carrying the batch's transactions plus its final
-  position, and must apply both **atomically together** (the batch effect-once contract;
-  required callback in this mode, `{:error, _}` halts before the checkpoint side).
-
-The batch closes IMMEDIATELY (never across) on any halt and on snapshot coordination.
-
-### XA transactions (ADR-0006)
-
-Two-phase XA is opt-in: `xa: :track` (default `:refuse` halts
-`:unsupported_transaction_shape` at the prepare, the original posture). A **one-phase**
-`XA COMMIT ... ONE PHASE` is an ordinary atomic commit — it carries fully-committed rows
-with no rollback risk, so it is DELIVERED in both modes (the one deliberate deviation
-from the pre-XA unconditional type-38 halt; ADR-0006 §2). Under `:track` a
-prepared transaction's rows are pooled in memory (bounded by `max_prepared_transactions`,
-default 10 000 — exceeding halts `:xa_prepared_pool_exhausted`, never evicted) and
-delivered **exactly once at the resolution**: `XA COMMIT` delivers the pooled rows as one
-transaction; `XA ROLLBACK` delivers zero rows (both advance the watermark over the prepare
-AND resolution GTIDs in a single write — a prepare never checkpoints alone, the
-crash-safe held-out watermark). A prepare that predates the pipeline resolves row-lessly
-(capstan enumerates `XA RECOVER` at every connect). `XA COMMIT`/`ROLLBACK` with no known
-prepare halts `:xa_commit_without_prepare` / `:xa_rollback_without_prepare`. The XID bytes
-are application data (Rule 1): pooled under a sha256 key, never logged, emitted, or
-telemetered — errors correlate on GTIDs. One-phase XA commits immediately. **The source
-account needs `XA_RECOVER_ADMIN`** for the connect-time enumeration (the preflight
-checks it). During an initial snapshot, a prepared XA on a snapshot table blocks the
-brief per-chunk lock (its row locks serialize against `LOCK TABLES … READ`), so a chunk
-is never captured over an unresolved XA.
-
-## Sink-owned checkpoint mode
-
-Omit `checkpoint_store:` and implement `c:Capstan.Sink.checkpoint/0` — the sink IS the
-checkpoint. `handle_transaction/1` must persist its data AND the delivered position
-**atomically together** and return the position; on (re)start capstan reads the resume
-position from `checkpoint/0`, delivers, and advances in-memory after each durable sink
-write. There is no store child and no separate checkpoint write — a crash between
-"delivery" and "checkpoint" is impossible by construction, which is what makes the mode
-**effect-once** (zero replays, zero skips across a kill/restart — the C1a acceptance
-marquee proves it live on an append-only ledger). An `handle_transaction/1` that returns
-`{:ok, position}` without having durably persisted that position breaks the mode's
-contract silently — the durability is YOURS to provide.
-
-### Column values
-
-Use the column value types described in `Capstan.Change` in both sink callbacks. A type
-outside the supported MySQL row formats or a value that cannot be decoded halts with
-`{:unsupported_column_type, detail}`.
-
-**Memory shape.** A transaction is buffered whole in pipeline memory between assembly and
-delivery, so peak memory scales with the source's largest single transaction; in snapshot mode
-add one fully-materialized chunk per table (bounded by `chunk_size`). A streaming (single-pass,
-non-buffering) delivery path for very large transactions is the multi-output-assembler
-follow-up noted in `docs/ROADMAP.md`'s C3 couplings — the day-one `changes` contract
-(`Enumerable.t()`, enumerate exactly once) already prepares sinks for it.
-
-## Checkpoint store (lib-owned mode)
-
-`Capstan.CheckpointStore` persists exactly one value per pipeline: the processed `gtid_set`
-string (`file`/`pos` are diagnostic and never persisted). Implement two callbacks:
+- Test whether a transaction is applied with `Capstan.Gtid.member?/2`. Never compare GTID
+  numbers: a GTID set can have gaps after a failover, a purge or with several sources.
 
 ```elixir
-@callback read(store()) :: {:ok, String.t() | nil} | {:error, term()}   # nil = never written
-@callback write(store(), gtid_set :: String.t()) :: :ok | {:error, term()}  # idempotent
+# Correct
+[uuid, gno] = String.split(txn.gtid, ":")
+Capstan.Gtid.member?(Capstan.Gtid.parse(applied_set), {uuid, String.to_integer(gno)})
+
+# Incorrect
+String.to_integer(gno) <= last_applied_gno
 ```
 
-`Capstan.CheckpointStore.InMemory` is a process-lifetime reference implementation
-(`start_link/1`, `read/1`, `write/2`) for tests and ephemeral pipelines — **not durable** across
-a restart. For production, implement the two callbacks over storage you already trust (your
-application database, a file written atomically) — `write/2` must be durable and idempotent.
-Bridge `Capstan.Position` through `read_position/2` / `write_position/3`, which apply
-the persist boundary so you never leak `file`/`pos`.
+- Treat the checkpoint as the set of processed transactions, delivered or filtered by
+  `tables:`. It is not a log of what your sink received.
 
-Wiring: `checkpoint_store: [module: impl, options: keyword()]` — the pipeline supervises the
-store, calling `impl.start_link(options)` (`options` defaults to `[]`). A store **fault** at
-read or write is retried up to 5 times (not configurable; `:config_invalid` is treated
-as permanent and halts immediately), then the pipeline halts fail-closed —
-`{:checkpoint_read_failed, reason}` / `{:checkpoint_write_failed, reason}`. This budget is
-separate from `max_command_retries`, which governs only pre-establish connection failures.
+## Column values
 
-## Initial snapshot (C2)
-
-Backfill the rows that pre-exist the pipeline's start, woven into the running stream so there is
-**no gap and no duplicate** at the snapshot→stream handoff (ADR-0005). Absent the `:snapshot`
-block, a pipeline is pure C1 — this is purely additive.
+- Match on the terms listed in `Capstan.Change`. Snapshot rows and streamed rows use the same
+  terms for the same stored value.
+- Handle `:zero_date` and `:zero_datetime`. MySQL zero dates are not Elixir dates.
+- Expect `BINARY(n)` values to keep their trailing NUL padding.
+- Use column names as strings. Never convert them to atoms.
+- Expect a halt with `{:unsupported_column_type, detail}` for a type or value capstan cannot
+  represent, such as pre-5.6 temporal columns or a JSON number that would lose digits.
 
 ```elixir
-Capstan.start_link(
-  connection: [...], server_id: 1001, sink: MyApp.Sink,
-  checkpoint_store: [module: MyApp.GtidStore],
-  tables: [{"app", "orders"}],                 # capture allowlist (must be a concrete list to snapshot :all)
-  snapshot: [
-    tables: [{"app", "orders"}],               # ⊆ captured; DEFAULTS to the captured list
-    store:  [module: MyApp.SnapshotStore],      # durable snapshot progress (SEPARATE from the gtid store)
-    chunk_size: 4096                            # rows per chunk (bounds the brief lock's hold + memory)
-  ]
-)
+# Correct
+defp to_db(:zero_date), do: nil
+defp to_db(%Date{} = date), do: date
+
+# Incorrect: assumes every DATE value is a Date
+defp to_db(date), do: Date.to_iso8601(date)
 ```
 
-**Source privilege.** The query account needs **`LOCK TABLES`** on the snapshot tables (in addition
-to `SELECT`) — capstan takes a brief per-chunk `LOCK TABLES … READ` to capture an exact GTID
-position (the read-only-replica-safe substitute for a written watermark; ADR-0005). No `RELOAD` /
-FTWRL. The preflight (`scripts/capstan-preflight.sql`) checks it.
+## Schema changes
 
-**The sink implements `handle_snapshot/2`** (optional in general; **required** in snapshot mode):
+- Read `objects` and `row_effects` on every `Capstan.SchemaChange` before returning `:ok`.
+- Treat `kind: :unknown` and `objects: :unknown` as an unknown impact. If you mirror tables,
+  return `{:error, reason}` for an impact you cannot handle; capstan halts before the statement
+  is checkpointed.
+- Treat `row_effects` (`:remove`, `:replace`, `:move`, `:rewrite`) as changes to rows that
+  arrive without row events.
+- Expect `kind: :other` only for account and role DDL.
 
 ```elixir
-@callback handle_snapshot([Capstan.Change.t()], Capstan.Snapshot.Meta.t()) :: :ok | {:error, term()}
+# Correct
+def handle_schema_change(%Capstan.SchemaChange{objects: :unknown}, _position),
+  do: {:error, :schema_change_unresolved}
+
+# Incorrect: acknowledges every statement without looking at it
+def handle_schema_change(_change, _position), do: :ok
 ```
 
-- The first argument is a **concrete list** of `%Capstan.Change{op: :snapshot}` (`record` = the full
-  row, `old_record` = `nil`) — a bounded, fully-materialized chunk, NOT the lazy `Enumerable.t()` of
-  `handle_transaction/1`. `Capstan.Snapshot.Meta` carries only value-free structural identity
-  (`schema`/`table`/`chunk_seq`/`g`/`final_chunk?`).
-- Consume the typed column values described in `Capstan.Change` the same way in both
-  callbacks. For example, use an integer primary key directly in `handle_snapshot/2`.
-- **Apply each chunk row as an UPSERT keyed on its primary key.** This is a HARD precondition: a
-  snapshot row may be superseded by a later streamed change, and the bounded crash-window re-emit
-  relies on upsert-by-PK to converge. Return `{:error, term()}` to halt fail-closed.
+The [Schema changes](documentation/topics/delivery/schema-changes.md) guide lists every kind.
 
-**Guarantees.** Strict-once in normal operation. The only duplicate window is a crash between the
-chunk's `{:ok}` and the durable `pk_cursor` persist — the one in-flight chunk re-emits, exactly C1's
-bounded posture; an upsert-by-PK sink converges. A DELETE landing in that same window is swept, not
-left as a phantom: a `delivered_pk` high-water (persisted before each emit) lets the cursor-gate
-forward a streamed delete of an already-delivered key on restart. **Resumable mid-backfill**: the
-per-table PK cursor lives in `MyApp.SnapshotStore` (implement `read/1`+`write/2` over a
-`%Capstan.Snapshot.State{}`, same durable/idempotent contract as the checkpoint store), and the
-backfill resumes with `WHERE pk > cursor` — never a re-scan from zero. A store whose
-`status: :complete` never re-snapshots.
+## Checkpoints
 
-**The snapshot table set is fixed once a durable state exists.** Adding or removing a table in
-`snapshot.tables` after a `:complete`/mid-snapshot state is a config/state divergence and halts
-`:snapshot_config_drifted` — a newly-added table would otherwise be silently never backfilled. To
-re-backfill a changed set, drop the durable snapshot state (a fresh start re-introspects config).
+- Choose the mode by configuration. With `checkpoint_store:` capstan stores the position
+  (library-owned); without it the sink stores it and must implement `checkpoint/0`
+  (sink-owned). Implementing `checkpoint/0` alone does not switch modes.
+- In library-owned mode, implement `start_link/1`, `read/1` and `write/2` from
+  `Capstan.CheckpointStore`. Store one value per pipeline, the GTID set string; make `write/2`
+  durable and idempotent; return `{:ok, nil}` from `read/1` only before the first write.
+- In sink-owned mode, write the data and `txn.position.gtid_set` in one atomic write, and
+  return the stored position from `checkpoint/0`. This mode delivers each transaction once.
+- Never use `Capstan.CheckpointStore.InMemory` or `Capstan.SnapshotStore.InMemory` in
+  production; a restart loses their contents.
+- Expect a store fault to be retried five times and then halt
+  `{:checkpoint_read_failed, reason}` or `{:checkpoint_write_failed, reason}`. A
+  `:config_invalid` fault halts at once. This budget is separate from `max_command_retries`.
 
-**Supported primary keys (order-faithful).** Chunking pages by MySQL `ORDER BY pk` while the
-gate compares in Elixir, so the comparison must provably match MySQL's: **integer**
-(signed/unsigned, incl. `BIGINT UNSIGNED`), **`BINARY`/`VARBINARY`**, **`CHAR`/`VARCHAR`**
-(any charset, any collation — ADR-0012), and **composites** of those. A string PK's ordering
-rides its collation WEIGHT BYTES, computed by the server on both sides (the chunk read selects
-`WEIGHT_STRING(pk)`; streamed raws resolve through a COLLATE-pinned `CONVERT` introducer) —
-Elixir never re-implements a collation. Two costs are inherent to the design: during a
-string-PK table's backfill window every streamed transaction carrying a NEW string key pays
-≥1 weight-resolution round trip on the source (repeated keys hit a bounded cache), and
-composite row-value pagination is a full index scan per page (a pre-existing cost class for
-composites of ANY type). On resume the persisted cursor's weight half is recomputed from its
-raw half, so both sides of every comparison always come from the same server.
+```elixir
+# Correct: sink-owned, data and position in one transaction
+Repo.transaction(fn ->
+  write_rows(txn.changes)
+  Repo.insert!(%Checkpoint{pipeline: "orders", gtid_set: txn.position.gtid_set},
+    on_conflict: :replace_all, conflict_target: :pipeline)
+end)
 
-Still refused `:snapshot_pk_unsupported_type`, on measured grounds (ADR-0012): the **TEXT
-family** (a prefix PK pays a filesort per chunk page — `Using filesort` vs `Using index` on
-VARCHAR — superlinear backfill) and **`ENUM`/`SET`** (the column's `ORDER BY` is
-member-position order while any string-context weight is string order — two disagreeing
-order spaces). `DECIMAL`/`DOUBLE`/`FLOAT`/temporal PKs remain refused (Elixir term-order
-diverges from MySQL).
+# Incorrect: position written separately; a crash between the writes loses or repeats data
+write_rows(txn.changes)
+Repo.insert!(%Checkpoint{pipeline: "orders", gtid_set: txn.position.gtid_set})
+```
 
-**Zero-row tables complete loudly (C2c).** A configured snapshot table with no
-pre-existing rows delivers exactly ONE snapshot beat — an empty `final_chunk?: true`
-chunk — so a sink gating per-table readiness on the final chunk never waits on an
-empty table. Tables that had rows deliver their final chunk as always.
+See [Delivery and checkpoints](documentation/topics/delivery/delivery-and-checkpoints.md).
 
-A `tables: :all` snapshot — which arises when the capture
-allowlist is itself `:all` — RESOLVES to the server's scoped base tables: the
-`information_schema.TABLES` enumeration filtered to `TABLE_TYPE = 'BASE TABLE'` outside the
-system schemas (`mysql`, `information_schema`, `performance_schema`, `sys`), ordered and
-deterministic (C2b). Views, system schemas, and temporary tables are excluded by construction;
-a server exposing no scoped base tables refuses `:snapshot_no_base_tables` (a misconfiguration,
-never a silent empty backfill). The resolved list is what the durable snapshot state binds —
-on resume, the stored set is the authority for what `:all` meant (`:all` always reconciles).
+## Start positions
 
-## Runtime halts (fail-closed)
+- Leave `start_position` at `:checkpoint` for a pipeline that restarts. It resumes from the
+  stored checkpoint.
+- Know what a first start does: an empty checkpoint asks for the whole retained binlog. If the
+  server has purged any of it, the pipeline halts `:data_gap`.
+- To start from now, seed the store once with `SELECT @@global.gtid_executed` before the first
+  start.
+- Never keep `start_position: :current` or a fixed `%Capstan.Position{}` in a restarting
+  configuration. Both override the stored checkpoint on every start, so a restart skips what
+  was committed while the pipeline was down.
 
-Any condition that could otherwise lose or corrupt data silently **halts the pipeline**: the
-processes exit `{:shutdown, {:halt, reason}}` and — because every child is
-`restart: :temporary` — the pipeline is **not** restarted. Your application observes the halt
-via `[:capstan, :connection, :halt]` / `[:capstan, :assembler, :halt]` telemetry (metadata
-`reason`) and decides whether to restart, reprovision, or page. Every reason is value-free.
+```elixir
+# Correct: seed once, then start with the default
+:ok = MyApp.CheckpointStore.write(store, gtid_executed)
 
-**Server preconditions** (checked at every connect): `:binlog_format_not_row`,
-`:binlog_row_image_not_full`, `:binlog_row_metadata_not_full`,
-`:binlog_row_value_options_not_empty`, `:gtid_mode_not_on` — these five are configuration and
-halt IMMEDIATELY (reconnecting cannot cure them). `:binlog_disabled` is the sixth variable
-with different semantics: `log_bin` is also TOPOLOGY — a managed failover window (observed on
-Aurora; ADR-0013) can transiently disable it — so a `:binlog_disabled` refusal is BUDGETED
-against `max_command_retries` and retried; when the budget exhausts, the halt keeps the
-distinct `:binlog_disabled` reason. An Aurora pipeline riding out failovers sizes its budget
-to the promotion window (the receipt's recipe: `max_command_retries: 120,
-reconnect_backoff: 5_000`). `:precondition_query_failed` halts without retrying.
+# Incorrect in a supervised, restarting pipeline
+start_position: :current
+```
 
-**Compressed transactions are consumed.** `binlog_transaction_compression=ON` sources stream
-normally: each `TRANSACTION_PAYLOAD` event is inflated by capstan's in-library pure-Elixir
-zstd decoder (RFC 8878; byte-exact conformance against reference-inflated frames) and its
-inner events fold through the assembler exactly as bare ones — the sink sees the transactions
-an uncompressed source would deliver. GTID/control/non-transactional events still arrive bare
-on such sources (a mix, by construction). A malformed payload — a non-ZSTD compression type,
-any zstd corruption signal, an uncompressed-size mismatch, a malformed inner header — halts
-with a value-free reason (`{:payload_header, _}` / `{:payload_inflate, _}` /
-`{:payload_inner, _}`); nothing is ever partially decoded. One named envelope:
-a payload whose declared or inflated size exceeds **1 GiB** refuses
-`:payload_too_large` — checked on the DECLARATION before a byte is allocated,
-so a zip-bomb frame costs nothing. The 1 GiB constant
-(`Capstan.Binlog.TransactionPayload`, `@max_inflated_bytes`) is an operating
-envelope consistent with the rest of the system — the assembler buffers whole
-transactions in memory, so a >1 GiB single transaction is beyond capstan's
-working set regardless of the decoder. Sources with legitimately larger
-transactions need that constant revisited (and a streaming assembler design
-with it).
+See [Start from now](documentation/how-to/start-from-now.md).
 
-**Connection** halts:
+## Batching
 
-- `:data_gap` — the server purged binlogs the pipeline still needs (also the fresh-start
-  case above). Re-seed or reprovision; resuming would silently skip transactions.
-- `:source_identity_mismatch` — the checkpoint carries GTIDs this server never executed;
-  almost always a checkpoint pointed at the wrong server.
-- `:server_id_conflict` — another replica with the same `server_id` is attached. A
-  **failover is not counted toward it**: when a reconnect observes a different
-  `@@server_uuid` (the promoted writer behind a cluster endpoint — the Aurora shape,
-  ADR-0013) and the gap check passes, the established-then-dropped budget resets; only
-  cycles against the SAME `@@server_uuid` (the eviction signature) accumulate to this
+- Add `batch: [max_transactions: n, flush_ms: ms]` to write the checkpoint once per batch.
+  Delivery stays per transaction; after a crash, up to one batch is delivered again.
+- Use `batch: [mode: :sink_owned]` only with a sink that implements `handle_batch/2` and stores
+  the batch and its position in one atomic write.
+- Expect a batch to close early before a schema change, during an initial snapshot and on a
   halt.
-- `:stream_stalled` — a persistent network partition outlived the liveness reconnect budget.
-- `:command_retries_exhausted` — pre-establish failures (connect/auth/query) exceeded
-  `max_command_retries`.
-- `:invalid_liveness_config` — `stream_timeout_ms <= heartbeat_period_ms`.
-- `:checksum_negotiation_failed`, `:unrecognized_dump_error`, `{:dump_failed, code}`,
-  `:unexpected_stream_packet`, `:receiver_down` — protocol-level refusals; the reason names
-  the site.
 
-**Delivery** halts (tagged tuples; telemetry reports the outer atom):
+## XA transactions
 
-- `{:sink_error, reason}` — your sink returned `{:error, reason}`; the checkpoint is held,
-  so the transaction is re-delivered after a restart (at-least-once).
-- `{:checkpoint_read_failed, reason}` / `{:checkpoint_write_failed, reason}` — store fault
-  after the retry budget.
-- `{:assembler_error, reason}` — a stream desync (`:begin_without_gtid`,
-  `:rows_without_transaction`, …) or a row the pipeline refuses to decode:
-  `:unmapped_table_id`, `{:unsupported_column_type, detail}` (a column outside the decoded breadth, e.g. pre-5.6 temporals), a compressed transaction payload, an unknown event type.
-- `:unsupported_transaction_shape` — an XA transaction under the default `xa: :refuse`
-  (the buffered rows are discarded, never delivered; ADR-0003). With `xa: :track`
-  (ADR-0006) XA no longer halts here — see "XA transactions" for the `:xa_*` halts
-  (pool exhaustion, prepare-GTID mismatch, resolution without prepare).
-- `{:event_parse_failed, reason}` — CRC mismatch or truncated event.
-- `{:event_decode_crashed, %Capstan.Error{}}` / `{:event_processing_crashed, %Capstan.Error{}}`
-  — an unexpected raise, captured value-free.
+- Leave `xa: :refuse` (the default) unless the source runs two-phase XA. Under it, a prepared
+  XA transaction halts `:unsupported_transaction_shape`. A one-phase `XA COMMIT ... ONE PHASE`
+  is delivered in both modes.
+- With `xa: :track`, grant `XA_RECOVER_ADMIN` and size `max_prepared_transactions` (default
+  10_000) for the most transactions prepared at once; exceeding it halts
+  `:xa_prepared_pool_exhausted`.
+- Expect a tracked transaction to be delivered once at `XA COMMIT` and not at all at
+  `XA ROLLBACK`.
 
-**Snapshot** halts (snapshot mode; each a distinct value-free reason per silent-loss condition):
+See [Stream XA transactions](documentation/how-to/stream-xa-transactions.md).
 
-- `:snapshot_table_no_primary_key` — a snapshot table has no usable key (no PK and no `NOT
-  NULL`-complete unique key).
-- `:snapshot_pk_unsupported_type` — a PK column outside the order-faithful allowlist (the
-  TEXT family, `ENUM`/`SET`, `DECIMAL`/`DOUBLE`/temporal — each on a measured or provable
-  ordering divergence; see ADR-0012).
-- `:snapshot_pk_weight_failed` — resolving a string PK's collation weights (ADR-0012) failed
-  on the source beyond the shared retry budget; an ungated change would be a silent gap/dup,
-  so the pipeline halts fail-closed instead.
-- `:snapshot_collation_contract_violated` — the bootstrap order-contract canary found the
-  source's `WEIGHT_STRING` byte order DISAGREEING with its `ORDER BY` order over a fixed
-  ASCII vector under the column's collation (ADR-0012). Every gate decision rests on that
-  equality; a server that breaks it would mis-gate silently, so the snapshot refuses to
-  open instead. A canary, not a proof — it covers the case/prefix/digit order classes the
-  suite exercises, not every character a future server could reorder.
-- `:snapshot_lock_unavailable` — the brief `LOCK TABLES … READ` failed (missing `LOCK TABLES`
-  privilege, or a lock-wait timeout) beyond the retry budget.
-- `:snapshot_schema_drifted` — a snapshot table's structure changed mid-backfill (a per-chunk
-  fingerprint change, or an observed DDL on the table).
-- `:snapshot_source_mismatch` — the query connection's `@@server_uuid` differs from the stream's
-  (a reconnect to a different replica, at connect or on any query-conn reconnect).
-- `:snapshot_config_drifted` — the configured `snapshot.tables` no longer match the durable
-  `%Capstan.Snapshot.State{}`'s table set (a table added/removed after a `:complete`/mid-snapshot
-  state). Halts rather than silently never backfilling the added table; drop the durable snapshot
-  state to re-backfill a changed set.
-- `:snapshot_chunk_read_failed` / `:snapshot_query_connect_failed` /
-  `:snapshot_bootstrap_gtid_read_failed` — a chunk read, query-connect, or `P0` read fault beyond
-  the budget.
-- `{:unsupported_column_type, detail}` — the snapshot cannot decode a column type or value.
-- `:snapshot_state_read_failed` / `:snapshot_state_write_failed` — a `SnapshotStore` fault (budgeted,
-  then halts).
-- `:snapshot_coordinator_down` — the snapshot coordinator died silently (a stranded backfill is a
-  gap, so it halts loud).
-- `{:snapshot_sink_error, reason}` / `{:snapshot_processing_crashed, %Capstan.Error{}}` — your
-  `handle_snapshot/2` returned `{:error, _}`, or the snapshot path raised (captured value-free).
+## Initial snapshot
+
+- Add a `snapshot:` block only with a library-owned `checkpoint_store:` and a durable
+  `snapshot: [store: ...]` that implements `Capstan.SnapshotStore`.
+- Implement `handle_snapshot/2` and apply every row as an upsert keyed on the primary key. A
+  streamed change can supersede a snapshot row, and after a crash the last chunk can arrive
+  again.
+- Store the `Capstan.Snapshot.State` whole and unchanged. It holds primary key values; never
+  log it.
+- Give every snapshot table a primary key, or a unique key on `NOT NULL` columns, made of
+  integer, `CHAR`, `VARCHAR`, `BINARY` or `VARBINARY` columns. Other key types return
+  `:snapshot_pk_unsupported_type`.
+- Grant `SELECT` and `LOCK TABLES` on snapshot tables.
+- List only captured tables in `snapshot: [tables: ...]`; another table returns
+  `:snapshot_table_not_captured`. Leaving it out snapshots every captured table; with
+  `tables: :all` that means every base table outside the system schemas.
+- Never change `snapshot: [tables: ...]` after a backfill has started; it halts
+  `:snapshot_config_drifted`. Delete the stored snapshot state to backfill a different set.
+- Expect one chunk with `final_chunk?: true` per table, even for an empty table.
+
+```elixir
+# Correct
+def handle_snapshot(changes, _meta) do
+  rows = Enum.map(changes, & &1.record)
+  Repo.insert_all("orders", rows, on_conflict: :replace_all, conflict_target: :id)
+  :ok
+end
+
+# Incorrect: a plain insert fails or duplicates on a repeated chunk
+def handle_snapshot(changes, _meta) do
+  Repo.insert_all("orders", Enum.map(changes, & &1.record))
+  :ok
+end
+```
+
+See [Initial snapshot](documentation/topics/snapshots/initial-snapshot.md).
+
+## Source server
+
+- Configure the source with `binlog_format=ROW`, `binlog_row_image=FULL`,
+  `binlog_row_metadata=FULL`, an empty `binlog_row_value_options`, `gtid_mode=ON` and the
+  binary log enabled. capstan checks all six at every connect and halts with a distinct reason.
+- Grant the account `REPLICATION SLAVE`, `REPLICATION CLIENT` and `SELECT`; add
+  `LOCK TABLES` for snapshots and `XA_RECOVER_ADMIN` for `xa: :track`.
+- Use `caching_sha2_password`. Add `:mysql_native_password` to `auth_plugins` only for an
+  account that still uses it; capstan logs a warning when it does.
+- Set `enforce_gtid_consistency=ON` as `gtid_mode=ON` requires; capstan does not check it.
+- Leave `binlog_transaction_compression` as it is. capstan decodes compressed transactions;
+  one over 1 GiB halts `:payload_too_large`.
+- Run the [preflight script](https://github.com/baselabs/capstan/blob/main/scripts/capstan-preflight.sql) against a source before the first connect.
+- On Aurora MySQL, set `max_command_retries: 120` and `reconnect_backoff: 5_000` so the
+  pipeline rides out a failover.
+
+See [Compatibility](documentation/topics/source/compatibility.md) and
+[Stream from Aurora MySQL](documentation/how-to/stream-from-aurora-mysql.md).
+
+## Halts
+
+- Never restart a halted pipeline blindly. A halt means continuing could lose or corrupt data;
+  read the reason first.
+- Observe halts through the `[:capstan, :connection, :halt]`, `[:capstan, :assembler, :halt]`
+  and `[:capstan, :snapshot, :halt]` telemetry events. The supervisor stays up with no
+  children; the halted processes exit `{:shutdown, {:halt, reason}}`.
+- Never put row values, statement text or credentials in an error reason. capstan's own
+  reasons, logs and telemetry carry none.
+
+[Halts and errors](documentation/topics/operations/halts.md) lists every reason with its cause
+and next action.
 
 ## Telemetry
 
-Both channels are fail-closed value-free and BOTH are key-allowlisted (a numeric row value —
-a balance, an account number — is a non-negative number, so a type-only gate would let it
-ride): metadata keys and measurement keys each pass their own allowlist, measurement values
-must be non-negative numbers, and the refusals name keys only, never values.
-
-| Event | Measurements | Metadata |
-| --- | --- | --- |
-| `[:capstan, :connection, :established]` | `establish_ms` | `server_version`, `tls` |
-| `[:capstan, :connection, :stream_timeout]` | — | `reason` |
-| `[:capstan, :connection, :halt]` | — | `reason` |
-| `[:capstan, :transaction, :committed]` | `change_count`, `sink_ms` | `gtid` |
-| `[:capstan, :transaction, :filtered]` | — | `gtid` |
-| `[:capstan, :transaction, :skipped]` | — | `gtid`, `reason` (`:already_processed`) |
-| `[:capstan, :schema_change, :received]` | — | `schema`, `table`, `kind` |
-| `[:capstan, :snapshot, :started]` | `table_count` | — |
-| `[:capstan, :snapshot, :chunk_completed]` | `row_count`, `chunk_seq` | `schema`, `table` |
-| `[:capstan, :snapshot, :completed]` | `table_count` | — |
-| `[:capstan, :snapshot, :halt]` | — | `reason` |
-| `[:capstan, :assembler, :halt]` | — | `reason` |
-
-`change_count` is computed before delivery (never by consuming the sink's single-pass
-`changes` enumerable); `sink_ms` spans the sink call; `establish_ms` spans
-connect-to-streaming. Commit-to-delivery lag is deliberately NOT measured: the pipeline
-does not thread the binlog commit timestamp, and wall-clock skew would make a naive
-difference a lie.
-
-The only log line emitted in normal operation is a `Logger` warning when authenticating with
-the deprecated `mysql_native_password` plugin.
-
-## Substrate requirements (ADR-0002)
-
-capstan verifies these at connect and refuses to start (a distinct reason per violation) if any
-is wrong:
-
-```
-binlog_format                 = ROW
-binlog_row_image              = FULL
-binlog_row_metadata           = FULL
-binlog_row_value_options      = ''   # PARTIAL_JSON is refused — it emits JSON diffs, not values
-gtid_mode                     = ON
-log_bin                       = enabled   # the binary log itself; see ADR-0013 for the Aurora case
-```
-
-`binlog_transaction_compression` may be either OFF or ON: compression is source-unilateral
-(no consumer opt-out), and capstan CONSUMES compressed transactions — the in-library
-pure-Elixir zstd decoder inflates each `TRANSACTION_PAYLOAD` event (ADR-0011), so an ON
-source streams normally instead of being refused before the dump.
-
-`enforce_gtid_consistency = ON` is recommended (implied by `gtid_mode = ON`) but is **not**
-separately checked. Multi-source replication is supported — a GTID set expresses multiple source
-UUIDs natively. The replication account authenticates via `caching_sha2_password` by default and
-needs `REPLICATION SLAVE`, `REPLICATION CLIENT`, and `SELECT`; `LOCK TABLES` for the
-snapshot path; and `XA_RECOVER_ADMIN` for `xa: :track` (the connect-time `XA RECOVER`
-enumeration).
+- Attach to the events in [Telemetry](documentation/topics/operations/telemetry.md). Metadata
+  and measurements are allowlisted and never carry row values.
+- Use `commit_ts` on `Capstan.Transaction` to compute replication lag in your sink.
