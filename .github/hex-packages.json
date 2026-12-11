@@ -30,6 +30,8 @@
       "lib/capstan.ex",
       "lib/capstan/assembler.ex",
       "lib/capstan/assembler_server.ex",
+      "lib/capstan/binlog/ddl.ex",
+      "lib/capstan/binlog/ddl_lexer.ex",
       "lib/capstan/binlog/decoder.ex",
       "lib/capstan/binlog/event.ex",
       "lib/capstan/binlog/rows.ex",
