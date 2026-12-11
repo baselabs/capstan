@@ -47,11 +47,13 @@ defmodule Capstan.Snapshot.Coordinator do
   #
   # The `pk_cursor` (re-read floor) still advances AFTER the emit — the at-least-once boundary
   # (tripwire 16): a crash between the sink's `{:ok}` and the `pk_cursor` persist re-emits the one
-  # chunk (bounded dup, C1's posture; an upsert-by-PK sink converges). The delivered-high-water persist comes FIRST, so in that same crash window `delivered_pk` survives AHEAD of the
+  # chunk (bounded dup, C1's posture; an upsert-by-PK sink converges). The delivered-high-water
+  # persist comes FIRST, so in that same crash window `delivered_pk` survives AHEAD of the
   # rolled-back `pk_cursor`; on restart the cursor-gate forwards a streamed delete of an
   # already-delivered key (`k ≤ delivered_pk`) instead of suppressing it, sweeping what would
   # otherwise be a permanent crash-window phantom (`Capstan.Snapshot.CursorGate` and
-  # `Capstan.Snapshot.State`). A fault persisting the delivered high-water halts fail-closed before any emit.
+  # `Capstan.Snapshot.State`). A fault persisting the delivered high-water halts fail-closed
+  # before any emit.
   #
   # ## Fail-closed halts (symmetric with C1)
   #
